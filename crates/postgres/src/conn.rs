@@ -168,6 +168,18 @@ pub enum PostgresVariant {
     Redshift,
 }
 
+impl PostgresVariant {
+    /// Classifies the server from the output of `SELECT version()`.
+    #[must_use]
+    pub fn from_version_string(version: &str) -> Self {
+        if version.contains("Redshift") {
+            PostgresVariant::Redshift
+        } else {
+            PostgresVariant::Default
+        }
+    }
+}
+
 /// A column description normalized across the per-variant schema-inference queries, so
 /// `get_schema` can build Arrow fields without caring how the metadata was obtained.
 struct ColumnDef {
@@ -300,6 +312,9 @@ pub struct PostgresConnection {
     pub conn: PostgresPooledConnection,
     unsupported_type_action: UnsupportedTypeAction,
     schemas: Arc<TableSchemas>,
+    /// The server variant, when the pool already knows it. `None` means
+    /// [`PostgresConnection::get_variant`] asks the server.
+    variant: Option<PostgresVariant>,
 }
 
 impl SchemaValidator for PostgresConnection {
@@ -342,6 +357,7 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
             conn,
             unsupported_type_action: UnsupportedTypeAction::default(),
             schemas: Arc::default(),
+            variant: None,
         }
     }
 
@@ -350,6 +366,7 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
             conn,
             unsupported_type_action: UnsupportedTypeAction::default(),
             schemas,
+            variant: None,
         }
     }
 
@@ -521,12 +538,26 @@ impl PostgresConnection {
         self
     }
 
+    /// Sets the server variant, so [`PostgresConnection::get_variant`] doesn't need a
+    /// `SELECT version()` round trip. The pool detects the variant once when it's built.
+    #[must_use]
+    pub fn with_variant(mut self, variant: PostgresVariant) -> Self {
+        self.variant = Some(variant);
+        self
+    }
+
+    /// Returns the server variant: the one set with [`PostgresConnection::with_variant`],
+    /// or else detected with `SELECT version()`.
     pub async fn get_variant(
         &self,
     ) -> Result<
         PostgresVariant,
         datafusion_table_providers_common::sql::db_connection_pool::dbconnection::Error,
     > {
+        if let Some(variant) = self.variant {
+            return Ok(variant);
+        }
+
         let row = self
             .conn
             .query_one("SELECT version()", &[])
@@ -541,13 +572,7 @@ impl PostgresConnection {
                 source: maybe_db_source_err(e),
             })?;
 
-        let variant = if version.contains("Redshift") {
-            PostgresVariant::Redshift
-        } else {
-            PostgresVariant::Default
-        };
-
-        Ok(variant)
+        Ok(PostgresVariant::from_version_string(&version))
     }
 
     async fn query_variant_and_schema(

@@ -25,6 +25,8 @@ use datafusion_table_providers::{
 };
 
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
+use datafusion_table_providers::util::secrets::to_secret_map;
+use datafusion_table_providers_postgres::conn::PostgresVariant;
 use datafusion_table_providers_postgres::PostgresTableFactory;
 use linktime::{ctor, dtor};
 use rstest::rstest;
@@ -188,6 +190,45 @@ async fn test_arrow_postgres_one_way() {
     test_postgres_delete_from(port).await;
     test_postgres_update(port).await;
     test_postgres_update_and_delete_without_a_filter(port).await;
+    test_postgres_server_info(port).await;
+}
+
+/// The pool detects the server variant and version once, and hands the variant to
+/// every connection it creates.
+async fn test_postgres_server_info(port: u16) {
+    let pool = common::get_postgres_connection_pool(port)
+        .await
+        .expect("Postgres connection pool should be created");
+
+    assert_eq!(pool.variant(), PostgresVariant::Default);
+    assert_eq!(pool.server_info().variant, PostgresVariant::Default);
+    assert_eq!(pool.max_size(), 10, "bb8 default pool size");
+
+    let conn = pool
+        .connect_direct()
+        .await
+        .expect("connection should be created");
+    let server_version_num: String = conn
+        .conn
+        .query_one("SHOW server_version_num", &[])
+        .await
+        .expect("SHOW server_version_num should succeed")
+        .get(0);
+    assert_eq!(
+        pool.server_version_num(),
+        Some(server_version_num.parse::<u32>().expect("numeric version")),
+    );
+    assert_eq!(
+        conn.get_variant().await.expect("variant should be known"),
+        PostgresVariant::Default
+    );
+
+    let mut params = common::get_pg_params(port);
+    params.insert("connection_pool_size".to_string(), "3".to_string());
+    let sized_pool = PostgresConnectionPool::new(to_secret_map(params))
+        .await
+        .expect("Postgres connection pool should be created");
+    assert_eq!(sized_pool.max_size(), 3);
 }
 
 /// Test PostgresTableWriter::delete_from() with a filter
