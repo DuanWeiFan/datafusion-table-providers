@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 mod common;
+mod copy_read;
 mod partitioned;
 mod schema;
 

@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 
-use crate::arrow_sql_gen::rows_to_arrow;
 use crate::arrow_sql_gen::schema::pg_data_type_to_arrow_type;
 use crate::arrow_sql_gen::schema::ParseContext;
+use crate::arrow_sql_gen::{pg_rows_to_arrow, rows_to_arrow, PgColumn};
 use crate::pool::ConnectionManager;
 use arrow::datatypes::Field;
 use arrow::datatypes::Schema;
@@ -18,6 +18,8 @@ use datafusion_table_providers_common::util::schema::SchemaValidator;
 use datafusion_table_providers_common::UnsupportedTypeAction;
 use datafusion_table_providers_common::SOURCE_TYPE_METADATA_KEY;
 use postgres_native_tls::MakeTlsConnector;
+use tokio_postgres::binary_copy::BinaryCopyOutStream;
+use tokio_postgres::types::Type;
 
 fn maybe_db_source_err(err: tokio_postgres::Error) -> Box<dyn Error + Send + Sync> {
     if let Some(err) = err.as_db_error() {
@@ -309,6 +311,73 @@ fn format_postgres_query_error(source: &bb8_postgres::tokio_postgres::Error) -> 
     rendered
 }
 
+/// Rows per Arrow record batch on the read path.
+const ROWS_PER_BATCH: usize = 4_000;
+
+/// How [`PostgresConnection`] reads query results when the query has no parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PostgresReadMode {
+    /// Run the query and read the rows from the extended query protocol (the default).
+    #[default]
+    Query,
+    /// Run `COPY (query) TO STDOUT (FORMAT binary)` and decode the binary COPY rows.
+    /// Less per-row protocol overhead for large reads. Queries with parameters, and
+    /// Redshift (which has no `COPY TO STDOUT`), always use [`PostgresReadMode::Query`].
+    Copy,
+}
+
+impl std::str::FromStr for PostgresReadMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "query" => Ok(Self::Query),
+            "copy" => Ok(Self::Copy),
+            other => Err(format!(
+                "unknown read_mode {other:?}; expected \"query\" or \"copy\""
+            )),
+        }
+    }
+}
+
+/// Turns a stream of converted batches into a DataFusion stream whose schema is the
+/// first batch's schema (or an empty stream with an empty schema when there are no rows).
+async fn into_record_batch_stream(
+    mut stream: futures::stream::BoxStream<
+        'static,
+        std::result::Result<arrow::array::RecordBatch, PostgresError>,
+    >,
+) -> Result<SendableRecordBatchStream> {
+    let Some(first_chunk) = stream.next().await else {
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::new(Schema::empty()),
+            stream::empty(),
+        )));
+    };
+
+    let first_chunk = first_chunk?;
+    let schema = first_chunk.schema(); // pull out the schema from the first chunk to use in the DataFusion Stream Adapter
+
+    let output_stream = stream! {
+       yield Ok(first_chunk);
+       while let Some(batch) = stream.next().await {
+            match batch {
+                Ok(batch) => {
+                    yield Ok(batch); // we can yield the batch as-is because we've already converted to Arrow in the chunk map
+                }
+                Err(e) => {
+                    yield Err(DataFusionError::Execution(format!("Failed to fetch batch: {e}")));
+                }
+            }
+       }
+    };
+
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        output_stream,
+    )))
+}
+
 pub struct PostgresConnection {
     pub conn: PostgresPooledConnection,
     unsupported_type_action: UnsupportedTypeAction,
@@ -319,6 +388,7 @@ pub struct PostgresConnection {
     /// TLS settings for sending a cancel request when a query is abandoned. `None`
     /// means abandoned queries aren't cancelled.
     cancel_tls: Option<MakeTlsConnector>,
+    read_mode: PostgresReadMode,
 }
 
 impl SchemaValidator for PostgresConnection {
@@ -385,6 +455,7 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
             schemas: Arc::default(),
             variant: None,
             cancel_tls: None,
+            read_mode: PostgresReadMode::default(),
         }
     }
 
@@ -395,6 +466,7 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
             schemas,
             variant: None,
             cancel_tls: None,
+            read_mode: PostgresReadMode::default(),
         }
     }
 
@@ -506,8 +578,13 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
         params: &[&'a (dyn ToSql + Sync)],
         projected_schema: Option<SchemaRef>,
     ) -> Result<SendableRecordBatchStream> {
-        // TODO: We should have a way to detect if params have been passed
-        // if they haven't we should use .copy_out instead, because it should be much faster
+        if params.is_empty()
+            && self.read_mode == PostgresReadMode::Copy
+            && self.variant == Some(PostgresVariant::Default)
+        {
+            return self.query_arrow_copy(sql, projected_schema).await;
+        }
+
         let streamable = self
             .conn
             .query_raw(sql, params.iter().copied()) // use .query_raw to get access to the underlying RowStream
@@ -515,43 +592,20 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
             .context(QuerySnafu)?;
 
         // chunk the stream into groups of rows
-        let mut stream = streamable.chunks(4_000).boxed().map(move |rows| {
-            let rows = rows
-                .into_iter()
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .context(QuerySnafu)?;
-            let rec = rows_to_arrow(rows.as_slice(), &projected_schema).context(ConversionSnafu)?;
-            Ok::<_, PostgresError>(rec)
-        });
+        let stream = streamable
+            .chunks(ROWS_PER_BATCH)
+            .map(move |rows| {
+                let rows = rows
+                    .into_iter()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .context(QuerySnafu)?;
+                let rec =
+                    rows_to_arrow(rows.as_slice(), &projected_schema).context(ConversionSnafu)?;
+                Ok::<_, PostgresError>(rec)
+            })
+            .boxed();
 
-        let Some(first_chunk) = stream.next().await else {
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                Arc::new(Schema::empty()),
-                stream::empty(),
-            )));
-        };
-
-        let first_chunk = first_chunk?;
-        let schema = first_chunk.schema(); // pull out the schema from the first chunk to use in the DataFusion Stream Adapter
-
-        let output_stream = stream! {
-           yield Ok(first_chunk);
-           while let Some(batch) = stream.next().await {
-                match batch {
-                    Ok(batch) => {
-                        yield Ok(batch); // we can yield the batch as-is because we've already converted to Arrow in the chunk map
-                    }
-                    Err(e) => {
-                        yield Err(DataFusionError::Execution(format!("Failed to fetch batch: {e}")));
-                    }
-                }
-           }
-        };
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            output_stream,
-        )))
+        into_record_batch_stream(stream).await
     }
 
     async fn execute(&self, sql: &str, params: &[&'a (dyn ToSql + Sync)]) -> Result<u64> {
@@ -580,6 +634,53 @@ impl PostgresConnection {
     pub fn with_cancel_on_abandon(mut self, tls: MakeTlsConnector) -> Self {
         self.cancel_tls = Some(tls);
         self
+    }
+
+    /// Sets how results of queries without parameters are read (default
+    /// [`PostgresReadMode::Query`]).
+    #[must_use]
+    pub fn with_read_mode(mut self, read_mode: PostgresReadMode) -> Self {
+        self.read_mode = read_mode;
+        self
+    }
+
+    /// Reads `sql`'s results with `COPY (sql) TO STDOUT (FORMAT binary)`.
+    async fn query_arrow_copy(
+        &self,
+        sql: &str,
+        projected_schema: Option<SchemaRef>,
+    ) -> Result<SendableRecordBatchStream> {
+        let sql = sql.trim_end().trim_end_matches(';');
+
+        // Binary COPY output has no column metadata, so get names and types first.
+        let statement = self.conn.prepare(sql).await.context(QuerySnafu)?;
+        let columns: Vec<PgColumn> = statement
+            .columns()
+            .iter()
+            .map(|column| PgColumn::new(column.name(), column.type_().clone()))
+            .collect();
+        let types: Vec<Type> = columns.iter().map(|c| c.type_().clone()).collect();
+
+        let copy = self
+            .conn
+            .copy_out(&format!("COPY ({sql}) TO STDOUT (FORMAT binary)"))
+            .await
+            .context(QuerySnafu)?;
+
+        let stream = BinaryCopyOutStream::new(copy, &types)
+            .chunks(ROWS_PER_BATCH)
+            .map(move |rows| {
+                let rows = rows
+                    .into_iter()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .context(QuerySnafu)?;
+                let rec = pg_rows_to_arrow(rows.as_slice(), &columns, &projected_schema)
+                    .context(ConversionSnafu)?;
+                Ok::<_, PostgresError>(rec)
+            })
+            .boxed();
+
+        into_record_batch_stream(stream).await
     }
 
     /// Returns the server variant: the one set with [`PostgresConnection::with_variant`],
