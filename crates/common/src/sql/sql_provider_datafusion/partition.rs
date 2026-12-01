@@ -53,6 +53,34 @@ pub trait ScanPartitioner: Send + Sync + fmt::Debug {
     fn parser_dialect(&self) -> SharedParserDialect {
         Arc::new(GenericDialect {})
     }
+
+    /// Called once per partitioned scan, after the predicates were chosen. Return a
+    /// [`ScanSession`] to run statements around every partition's query, for example
+    /// so all partitions read the same snapshot. The default returns `None`.
+    ///
+    /// # Errors
+    ///
+    /// An error makes the scan run as one query instead.
+    async fn begin_scan(
+        &self,
+        _table: &TableReference,
+    ) -> DataFusionResult<Option<Arc<dyn ScanSession>>> {
+        Ok(None)
+    }
+}
+
+/// Statements run on each partition's connection around its query. The session lives
+/// until every partition of the scan has finished (or was dropped).
+pub trait ScanSession: Send + Sync + fmt::Debug {
+    /// Run before the partition's query, in order.
+    fn partition_prelude(&self) -> Vec<String>;
+
+    /// Run after the partition's results were read to the end.
+    fn partition_epilogue(&self) -> Vec<String>;
+
+    /// Run when the partition was abandoned before its results were read (passed to
+    /// `DbConnection::abandon`).
+    fn partition_abort(&self) -> Vec<String>;
 }
 
 /// The partition predicates chosen for one scan.
@@ -60,12 +88,14 @@ pub trait ScanPartitioner: Send + Sync + fmt::Debug {
 pub struct ScanPartitions {
     predicates: Arc<[String]>,
     parser_dialect: SharedParserDialect,
+    session: Option<Arc<dyn ScanSession>>,
 }
 
 impl fmt::Debug for ScanPartitions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScanPartitions")
             .field("predicates", &self.predicates)
+            .field("session", &self.session)
             .finish_non_exhaustive()
     }
 }
@@ -76,7 +106,21 @@ impl ScanPartitions {
         Self {
             predicates: predicates.into(),
             parser_dialect,
+            session: None,
         }
+    }
+
+    /// Runs `session`'s statements around every partition's query.
+    #[must_use]
+    pub fn with_session(mut self, session: Arc<dyn ScanSession>) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// The session wrapped around each partition's query, if any.
+    #[must_use]
+    pub fn session(&self) -> Option<&Arc<dyn ScanSession>> {
+        self.session.as_ref()
     }
 
     /// The number of partitions.

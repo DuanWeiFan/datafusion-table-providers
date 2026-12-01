@@ -135,12 +135,22 @@ ctx.register_table("t", factory.table_provider(TableReference::bare("t")).await?
 ctx.sql("SELECT * FROM t").await?.write_parquet("out/", Default::default(), None).await?;
 ```
 
-With `CREATE EXTERNAL TABLE`, use the options `scan_partitioning 'ctid'` and `max_scan_partitions '8'`.
+With `CREATE EXTERNAL TABLE`, use the options `scan_partitioning 'ctid'` (or `'primary_key'`), `max_scan_partitions '8'` and `scan_snapshot 'true'`.
+
+Two ways to split a scan:
+
+| | `Ctid` | `PrimaryKey` |
+|---|---|---|
+| Splits by | ranges of physical pages | ranges of a single-column primary key |
+| Needs | Postgres 14+ | a single-column primary key, and `pg_stats` (run `ANALYZE`) unless the key is an integer (then min/max is split evenly) |
+| Best for | full-table exports | scans filtered on the key, Postgres < 14 |
 
 - The partition count is the smallest of: the session's `target_partitions`, `connection_pool_size - 1`, `max_scan_partitions`, and one partition per 1024 pages (8 MiB) of table. Raise `connection_pool_size` (default 10) for more partitions.
 - Partitions only plain tables and materialized views, on Postgres 14+ (TID Range Scan). Redshift, older servers, views, and partitioned parent tables use one query.
 - Scans with a `LIMIT` use one query.
-- Each partition reads its own snapshot. An `UPDATE` writes a new copy of the row, possibly on a page in another partition's range, so rows updated during the scan may be missed or returned twice. Only partition scans of tables that aren't being updated. Output has no global order unless the query sorts it.
+- By default each partition reads its own snapshot, so rows changed during the scan may be missed (never duplicated). With `.with_scan_snapshot(true)` all partitions import one exported snapshot and see the table as of planning time. This holds one extra connection for the whole scan and doesn't work through PgBouncer in transaction mode.
+- Output has no global order unless the query sorts it.
+- `read_mode=copy` (pool parameter) reads results with binary `COPY`. In our benchmark it wasn't faster than the default `query`, so measure before switching.
 - Dropping a query early cancels the partitions' server-side queries.
 
 ### ClickHouse

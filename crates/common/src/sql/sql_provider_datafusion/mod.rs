@@ -19,7 +19,7 @@ use datafusion::{
     physical_plan::execution_plan::{Boundedness, EmissionType},
     sql::unparser::dialect::{DefaultDialect, Dialect},
 };
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use snafu::prelude::*;
 use std::{fmt, sync::Arc};
 use std::{
@@ -57,7 +57,9 @@ mod expr;
 pub mod federation;
 mod partition;
 
-pub use partition::{inject_predicate, ScanPartitioner, ScanPartitions, SharedParserDialect};
+pub use partition::{
+    inject_predicate, ScanPartitioner, ScanPartitions, ScanSession, SharedParserDialect,
+};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -221,7 +223,18 @@ impl<T, P> SqlTable<T, P> {
             return exec;
         }
 
-        let partitions = ScanPartitions::new(predicates, partitioner.parser_dialect());
+        let mut partitions = ScanPartitions::new(predicates, partitioner.parser_dialect());
+        match partitioner.begin_scan(&self.table_reference).await {
+            Ok(Some(session)) => partitions = partitions.with_session(session),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "Not partitioning the scan of {}: couldn't start the scan session: {e}",
+                    self.table_reference
+                );
+                return exec;
+            }
+        }
         match exec.with_scan_partitions(partitions) {
             Ok(partitioned) => partitioned,
             Err(e) => {
@@ -891,7 +904,12 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
             "SqlExec partition {partition}/{} sql: {sql}",
             partitions.len()
         );
-        let fut = get_stream_holding_connection(Arc::clone(&self.pool), sql, Arc::clone(&schema));
+        let fut = get_stream_holding_connection(
+            Arc::clone(&self.pool),
+            sql,
+            Arc::clone(&schema),
+            partitions.session().cloned(),
+        );
         let stream = futures::stream::once(fut).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
@@ -909,6 +927,22 @@ pub async fn get_stream<T: 'static, P: 'static>(
         .map_err(to_execution_error)
 }
 
+/// Calls `$call` (the same method name on the sync and async connection APIs) on a
+/// held connection. The async reference is taken in its own statement so nothing that
+/// isn't `Sync` is borrowed across the `.await`.
+macro_rules! on_held_connection {
+    ($held:expr, $conn:ident => $call:expr) => {{
+        let async_conn = $held.async_conn()?;
+        match async_conn {
+            Some($conn) => $call.await.map_err(to_execution_error),
+            None => {
+                let $conn = $held.sync_conn()?;
+                $call.map_err(to_execution_error)
+            }
+        }
+    }};
+}
+
 /// Like [`get_stream`], but the returned stream keeps its pooled connection until the
 /// stream is dropped.
 ///
@@ -917,84 +951,110 @@ pub async fn get_stream<T: 'static, P: 'static>(
 /// caller can then get the same connection and wait for this whole result set first.
 /// Partitions must not share a connection like that, or they run one after another.
 ///
-/// If the stream (or this future) is dropped before the results are fully read, the
-/// connection is passed to [`DbConnection::abandon`], which may cancel the query.
-/// Because the connection is still held at that point, a cancel can't reach another
-/// caller's query.
+/// With a `session`, its prelude runs before the query and its epilogue after the last
+/// batch. If the stream (or this future) is dropped before the results are fully read,
+/// the connection is passed to [`DbConnection::abandon`](db_connection_pool::dbconnection::DbConnection::abandon)
+/// with the session's abort statements, which may cancel the query. Because the
+/// connection is still held at that point, a cancel can't reach another caller's query.
 pub async fn get_stream_holding_connection<T: 'static, P: 'static>(
     pool: Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
     sql: String,
     projected_schema: SchemaRef,
+    session: Option<Arc<dyn ScanSession>>,
 ) -> DataFusionResult<SendableRecordBatchStream> {
-    let held = HeldConnection {
+    let abort = session
+        .as_ref()
+        .map(|session| session.partition_abort())
+        .unwrap_or_default();
+    let mut held = HeldConnection {
         conn: Some(pool.connect().await.map_err(to_execution_error)?),
         finished: false,
+        abort,
+        session: session.clone(),
     };
-    let conn = held
-        .conn
-        .as_ref()
-        .ok_or_else(|| DataFusionError::Internal("held connection missing".to_string()))?;
 
-    let stream = if let Some(sync_conn) = conn.as_sync() {
-        sync_conn
-            .query_arrow(&sql, &[], Some(projected_schema))
-            .map_err(to_execution_error)?
-    } else if let Some(async_conn) = conn.as_async() {
-        async_conn
-            .query_arrow(&sql, &[], Some(projected_schema))
-            .await
-            .map_err(to_execution_error)?
-    } else {
-        return Err(to_execution_error(
-            db_connection_pool::dbconnection::Error::UnableToDowncastConnection {},
-        ));
-    };
+    if let Some(session) = &session {
+        for statement in session.partition_prelude() {
+            on_held_connection!(held, conn => conn.execute(&statement, &[]))?;
+        }
+    }
+
+    let stream = on_held_connection!(held, conn => conn.query_arrow(&sql, &[], Some(Arc::clone(&projected_schema))))?;
 
     let schema = stream.schema();
+    let epilogue = session
+        .map(|session| session.partition_epilogue())
+        .unwrap_or_default();
+
+    // Runs once `stream` is exhausted (`chain` polls it only then). If the stream is
+    // dropped earlier, this future is dropped unstarted and `held` abandons the query.
+    let finish = futures::stream::once(async move {
+        for statement in &epilogue {
+            on_held_connection!(held, conn => conn.execute(statement, &[]))?;
+        }
+        held.mark_finished();
+        Ok::<_, DataFusionError>(())
+    })
+    .filter_map(|result| async move { result.err().map(Err) });
+
     Ok(Box::pin(RecordBatchStreamAdapter::new(
         schema,
-        HeldConnectionStream {
-            inner: stream,
-            held,
-        },
+        stream.chain(finish),
     )))
 }
 
 /// A connection that stays out of the pool until its query's results are read.
 struct HeldConnection<T: 'static, P: 'static> {
     conn: Option<Box<dyn db_connection_pool::dbconnection::DbConnection<T, P>>>,
-    /// Set once the results were read to the end.
+    /// Set once the results were read to the end (and any epilogue ran).
     finished: bool,
+    /// Statements for `abandon` (from the scan session).
+    abort: Vec<String>,
+    /// Keeps the scan session alive until this partition is done with it.
+    session: Option<Arc<dyn ScanSession>>,
+}
+
+impl<T: 'static, P: 'static> HeldConnection<T, P> {
+    fn connection(
+        &self,
+    ) -> DataFusionResult<&dyn db_connection_pool::dbconnection::DbConnection<T, P>> {
+        self.conn
+            .as_deref()
+            .ok_or_else(|| DataFusionError::Internal("held connection missing".to_string()))
+    }
+
+    /// The connection's async API, or `None` if it's a sync connection.
+    fn async_conn(
+        &self,
+    ) -> DataFusionResult<Option<&dyn db_connection_pool::dbconnection::AsyncDbConnection<T, P>>>
+    {
+        Ok(self.connection()?.as_async())
+    }
+
+    fn sync_conn(
+        &self,
+    ) -> DataFusionResult<&dyn db_connection_pool::dbconnection::SyncDbConnection<T, P>> {
+        self.connection()?.as_sync().ok_or_else(|| {
+            to_execution_error(
+                db_connection_pool::dbconnection::Error::UnableToDowncastConnection {},
+            )
+        })
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
 }
 
 impl<T: 'static, P: 'static> Drop for HeldConnection<T, P> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             if !self.finished {
-                conn.abandon();
+                conn.abandon(std::mem::take(&mut self.abort));
             }
         }
-    }
-}
-
-/// A record batch stream that owns the connection its query runs on.
-struct HeldConnectionStream<T: 'static, P: 'static> {
-    inner: SendableRecordBatchStream,
-    held: HeldConnection<T, P>,
-}
-
-impl<T: 'static, P: 'static> futures::Stream for HeldConnectionStream<T, P> {
-    type Item = DataFusionResult<datafusion::arrow::record_batch::RecordBatch>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let poll = self.inner.as_mut().poll_next(cx);
-        if let std::task::Poll::Ready(None) = poll {
-            self.held.finished = true;
-        }
-        poll
+        // The session (if this was its last user) is released after the connection.
+        self.session.take();
     }
 }
 

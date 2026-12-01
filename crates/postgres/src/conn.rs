@@ -421,23 +421,34 @@ impl<'a> DbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)> for Post
         Some(self)
     }
 
-    /// Cancels the running query, then returns the connection to the pool.
+    /// Cancels the running query, runs `cleanup` (e.g. `ROLLBACK`), then returns the
+    /// connection to the pool.
     ///
-    /// The connection stays checked out until the cancel request has been sent, so
-    /// the cancel can't hit a query another caller has started on it. A cancel that
-    /// arrives after the query finished is ignored by the server.
-    fn abandon(self: Box<Self>) {
-        let Some(tls) = self.cancel_tls.clone() else {
+    /// The connection stays checked out until both are done, so the cancel can't hit a
+    /// query another caller has started on it, and nobody gets a connection still
+    /// inside this scan's transaction. A cancel that arrives after the query finished
+    /// is ignored by the server.
+    fn abandon(self: Box<Self>, cleanup: Vec<String>) {
+        if self.cancel_tls.is_none() && cleanup.is_empty() {
             return;
-        };
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            tracing::debug!("No Tokio runtime to cancel an abandoned Postgres query");
+            tracing::warn!("No Tokio runtime to cancel an abandoned Postgres query");
             return;
         };
         let token = self.conn.cancel_token();
         handle.spawn(async move {
-            if let Err(e) = token.cancel_query(tls).await {
-                tracing::debug!("Failed to cancel an abandoned Postgres query: {e}");
+            if let Some(tls) = self.cancel_tls.clone() {
+                if let Err(e) = token.cancel_query(tls).await {
+                    tracing::debug!("Failed to cancel an abandoned Postgres query: {e}");
+                }
+            }
+            for statement in cleanup {
+                if let Err(e) = self.conn.batch_execute(&statement).await {
+                    tracing::debug!(
+                        "Cleanup of an abandoned Postgres query failed ({statement}): {e}"
+                    );
+                }
             }
             drop(self);
         });
