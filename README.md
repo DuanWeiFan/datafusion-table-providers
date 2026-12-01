@@ -1,5 +1,9 @@
 # DataFusion Table Providers
 
+> **This is a fork** of [datafusion-contrib/datafusion-table-providers](https://github.com/datafusion-contrib/datafusion-table-providers), not the official project.
+> The `pg-perf` branch adds faster bulk reads for the Postgres table provider: partitioned (parallel) scans and binary `COPY`.
+> `main` mirrors upstream unchanged. For the official project, crates and issues, go upstream.
+
 Note: This is not an official Apache Software Foundation project.
 
 The goal of this repo is to extend the capabilities of DataFusion to support additional data sources via implementations of the `TableProvider` trait.
