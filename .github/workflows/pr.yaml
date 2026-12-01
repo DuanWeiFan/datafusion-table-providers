@@ -261,6 +261,31 @@ jobs:
       - name: Run ScyllaDB integration tests
         run: cargo test -p datafusion-table-providers --test integration --no-default-features --features cassandra -- --nocapture cassandra
 
+  postgres-13-integration-test:
+    # pg-perf fork: ctid partitioning must turn itself off before Postgres 14 (no TID
+    # Range Scan); everything else must still work there.
+    name: Postgres 13 Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      PG_DOCKER_IMAGE: postgres:13
+      RUST_LOG: info
+      RUST_TEST_THREADS: "4"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pull Postgres image
+        run: docker pull "${PG_DOCKER_IMAGE}"
+
+      - name: Run Postgres integration tests
+        run: cargo test -p datafusion-table-providers --test integration --no-default-features --features postgres -- postgres
+
   python-integration-test:
     name: Python Tests
     runs-on: ubuntu-latest

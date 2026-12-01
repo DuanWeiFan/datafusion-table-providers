@@ -173,11 +173,19 @@ async fn test_postgres_partitioned_scans() {
     let ctx = make_ctx(TARGET_PARTITIONS);
     ctx.register_table("part_big", sql_table(&pool, "part_big", ctid(&pool)).await)
         .expect("register");
+    // ctid ranges need Postgres 14+ (TID Range Scan); before that the partitioner
+    // turns itself off and the scan runs as one query.
+    let ctid_supported = pool.server_version_num().unwrap_or(0) >= 140_000;
+    let ctid_partitions = |n: usize| if ctid_supported { n } else { 1 };
     let full = plan(&ctx, "SELECT id FROM part_big").await;
-    assert_eq!(sql_exec_partitions(&full), Some(TARGET_PARTITIONS));
+    assert_eq!(
+        sql_exec_partitions(&full),
+        Some(ctid_partitions(TARGET_PARTITIONS))
+    );
     let verbose = displayable(full.as_ref()).indent(true).to_string();
-    assert!(
+    assert_eq!(
         verbose.contains("ctid"),
+        ctid_supported,
         "partition predicates in EXPLAIN VERBOSE:\n{verbose}"
     );
     assert_eq!(
@@ -262,7 +270,7 @@ async fn test_postgres_partitioned_scans() {
         .expect("register");
     assert_eq!(
         sql_exec_partitions(&plan(&factory_ctx, "SELECT id FROM part_big").await),
-        Some(3)
+        Some(ctid_partitions(3))
     );
     assert_eq!(
         int64_column(&factory_ctx, "SELECT id FROM part_big").await,
@@ -513,7 +521,9 @@ async fn test_postgres_primary_key_partitions_and_snapshots() {
         Some(1)
     );
 
-    // Snapshot mode: rows committed after planning aren't seen by any partition.
+    // Snapshot mode: rows committed after planning aren't seen by any partition. (The
+    // primary-key partitioner works on every Postgres version; snapshots only apply to
+    // partitioned scans, since a single query is consistent by itself.)
     let snap_ctx = make_ctx(TARGET_PARTITIONS);
     snap_ctx
         .register_table(
@@ -521,7 +531,7 @@ async fn test_postgres_primary_key_partitions_and_snapshots() {
             sql_table(
                 &pool,
                 "snap",
-                Arc::new(PgCtidPartitioner::new(Arc::clone(&pool)).with_snapshot(true)),
+                Arc::new(PgPrimaryKeyPartitioner::new(Arc::clone(&pool)).with_snapshot(true)),
             )
             .await,
         )
