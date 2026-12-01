@@ -17,6 +17,7 @@ use datafusion_table_providers_common::util::handle_unsupported_type_error;
 use datafusion_table_providers_common::util::schema::SchemaValidator;
 use datafusion_table_providers_common::UnsupportedTypeAction;
 use datafusion_table_providers_common::SOURCE_TYPE_METADATA_KEY;
+use postgres_native_tls::MakeTlsConnector;
 
 fn maybe_db_source_err(err: tokio_postgres::Error) -> Box<dyn Error + Send + Sync> {
     if let Some(err) = err.as_db_error() {
@@ -195,7 +196,7 @@ struct ColumnDef {
 
 /// Quotes a SQL identifier for safe interpolation into a statement that can't use bind
 /// parameters (e.g. Redshift `SHOW COLUMNS`), doubling any embedded double quotes.
-fn quote_pg_identifier(ident: &str) -> String {
+pub(crate) fn quote_pg_identifier(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
@@ -315,6 +316,9 @@ pub struct PostgresConnection {
     /// The server variant, when the pool already knows it. `None` means
     /// [`PostgresConnection::get_variant`] asks the server.
     variant: Option<PostgresVariant>,
+    /// TLS settings for sending a cancel request when a query is abandoned. `None`
+    /// means abandoned queries aren't cancelled.
+    cancel_tls: Option<MakeTlsConnector>,
 }
 
 impl SchemaValidator for PostgresConnection {
@@ -346,6 +350,28 @@ impl<'a> DbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)> for Post
     ) -> Option<&dyn AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>> {
         Some(self)
     }
+
+    /// Cancels the running query, then returns the connection to the pool.
+    ///
+    /// The connection stays checked out until the cancel request has been sent, so
+    /// the cancel can't hit a query another caller has started on it. A cancel that
+    /// arrives after the query finished is ignored by the server.
+    fn abandon(self: Box<Self>) {
+        let Some(tls) = self.cancel_tls.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::debug!("No Tokio runtime to cancel an abandoned Postgres query");
+            return;
+        };
+        let token = self.conn.cancel_token();
+        handle.spawn(async move {
+            if let Err(e) = token.cancel_query(tls).await {
+                tracing::debug!("Failed to cancel an abandoned Postgres query: {e}");
+            }
+            drop(self);
+        });
+    }
 }
 
 #[async_trait::async_trait]
@@ -358,6 +384,7 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
             unsupported_type_action: UnsupportedTypeAction::default(),
             schemas: Arc::default(),
             variant: None,
+            cancel_tls: None,
         }
     }
 
@@ -367,6 +394,7 @@ impl<'a> AsyncDbConnection<PostgresPooledConnection, &'a (dyn ToSql + Sync)>
             unsupported_type_action: UnsupportedTypeAction::default(),
             schemas,
             variant: None,
+            cancel_tls: None,
         }
     }
 
@@ -543,6 +571,14 @@ impl PostgresConnection {
     #[must_use]
     pub fn with_variant(mut self, variant: PostgresVariant) -> Self {
         self.variant = Some(variant);
+        self
+    }
+
+    /// Lets [`DbConnection::abandon`] cancel the running query, connecting with `tls`
+    /// (the pool's TLS settings) to send the cancel request.
+    #[must_use]
+    pub fn with_cancel_on_abandon(mut self, tls: MakeTlsConnector) -> Self {
+        self.cancel_tls = Some(tls);
         self
     }
 

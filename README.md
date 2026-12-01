@@ -118,6 +118,31 @@ cargo run -p datafusion-table-providers --example postgres --features postgres
 
 ```
 
+#### Parallel (partitioned) scans
+
+*Added in this fork's `pg-perf` branch.* A Postgres scan can be split into ranges of the table's physical pages (`ctid` ranges), read in parallel on separate pooled connections and exposed to DataFusion as separate partitions. This speeds up bulk reads such as Postgres → Parquet exports.
+
+```rust
+use datafusion_table_providers::postgres::{PostgresScanPartitioning, PostgresTableFactory};
+
+let factory = PostgresTableFactory::new(pool)
+    .with_scan_partitioning(PostgresScanPartitioning::Ctid)
+    .with_max_scan_partitions(8); // optional cap
+
+// Don't register the federation optimizer for exports: queries it pushes down run as one query.
+let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
+ctx.register_table("t", factory.table_provider(TableReference::bare("t")).await?)?;
+ctx.sql("SELECT * FROM t").await?.write_parquet("out/", Default::default(), None).await?;
+```
+
+With `CREATE EXTERNAL TABLE`, use the options `scan_partitioning 'ctid'` and `max_scan_partitions '8'`.
+
+- The partition count is the smallest of: the session's `target_partitions`, `connection_pool_size - 1`, `max_scan_partitions`, and one partition per 1024 pages (8 MiB) of table. Raise `connection_pool_size` (default 10) for more partitions.
+- Partitions only plain tables and materialized views, on Postgres 14+ (TID Range Scan). Redshift, older servers, views, and partitioned parent tables use one query.
+- Scans with a `LIMIT` use one query.
+- Each partition reads its own snapshot, so rows changed during the scan may be missed (never duplicated). Output has no global order unless the query sorts it.
+- Dropping a query early cancels the partitions' server-side queries.
+
 ### ClickHouse
 
 In order to run the Clickhouse example, you need to have a Clickhouse server running. You can use the following command to start a Clickhouse server in a Docker container the example can use:

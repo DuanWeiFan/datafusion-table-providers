@@ -293,6 +293,18 @@ pub struct PostgresConnectionPool {
     io_handle: Option<Handle>,
     schemas: Arc<TableSchemas>,
     server_info: PostgresServerInfo,
+    /// The pool's TLS settings, used to send cancel requests for abandoned queries.
+    tls: CancelTls,
+}
+
+/// [`MakeTlsConnector`] doesn't implement `Debug`, which the pool derives.
+#[derive(Clone)]
+struct CancelTls(MakeTlsConnector);
+
+impl std::fmt::Debug for CancelTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CancelTls")
+    }
 }
 
 impl PostgresConnectionPool {
@@ -448,7 +460,7 @@ impl PostgresConnectionPool {
 
         let join_push_down = get_join_context(&config);
 
-        let mut manager = ConnectionManager::new(config, connector);
+        let mut manager = ConnectionManager::new(config, connector.clone());
         if let Some(provider) = password_provider {
             manager = manager.with_password_provider(provider);
         }
@@ -487,6 +499,7 @@ impl PostgresConnectionPool {
             io_handle: None,
             schemas: Arc::default(),
             server_info,
+            tls: CancelTls(connector),
         })
     }
 
@@ -546,6 +559,7 @@ impl PostgresConnectionPool {
     fn new_connection(&self, conn: PostgresPooledConnection) -> PostgresConnection {
         PostgresConnection::new_with_schemas(conn, Arc::clone(&self.schemas))
             .with_variant(self.server_info.variant)
+            .with_cancel_on_abandon(self.tls.0.clone())
     }
 
     /// Returns a direct connection to the underlying database.

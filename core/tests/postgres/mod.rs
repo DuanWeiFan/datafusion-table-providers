@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 mod common;
+mod partitioned;
 mod schema;
 
 async fn arrow_postgres_round_trip(
