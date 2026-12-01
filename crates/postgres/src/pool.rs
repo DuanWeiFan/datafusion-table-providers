@@ -1,4 +1,4 @@
-use crate::conn::{PostgresConnection, PostgresPooledConnection};
+use crate::conn::{PostgresConnection, PostgresPooledConnection, PostgresVariant};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::TableReference;
 use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::Arc};
@@ -227,6 +227,64 @@ impl bb8::ManageConnection for ConnectionManager {
     }
 }
 
+/// Facts about the server, detected once when the pool is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostgresServerInfo {
+    /// Vanilla Postgres (or a compatible server) vs Redshift.
+    pub variant: PostgresVariant,
+    /// `server_version_num`, e.g. `160004` for 16.4. `None` on Redshift, or when the
+    /// server doesn't report it.
+    pub version_num: Option<u32>,
+}
+
+/// Detects the server variant and version. Runs `SELECT version()`, plus
+/// `current_setting('server_version_num')` on non-Redshift servers.
+///
+/// A failing `version()` query is an error (it replaces the pool's old `SELECT 1`
+/// health check). A missing or unparseable `server_version_num` only logs a warning,
+/// because some Postgres-compatible servers don't report it.
+async fn detect_server_info(
+    client: &tokio_postgres::Client,
+) -> std::result::Result<PostgresServerInfo, tokio_postgres::Error> {
+    let version: String = client
+        .query_one("SELECT version()", &[])
+        .await?
+        .try_get(0)?;
+    let variant = PostgresVariant::from_version_string(&version);
+
+    let version_num = match variant {
+        PostgresVariant::Redshift => None,
+        PostgresVariant::Default => {
+            let setting = client
+                .query_one("SELECT current_setting('server_version_num')", &[])
+                .await
+                .and_then(|row| row.try_get::<_, String>(0));
+            match setting {
+                Ok(setting) => {
+                    let parsed = parse_server_version_num(&setting);
+                    if parsed.is_none() {
+                        tracing::warn!("Unrecognized server_version_num {setting:?}; treating the Postgres version as unknown");
+                    }
+                    parsed
+                }
+                Err(e) => {
+                    tracing::warn!("Couldn't read server_version_num ({e}); treating the Postgres version as unknown");
+                    None
+                }
+            }
+        }
+    };
+
+    Ok(PostgresServerInfo {
+        variant,
+        version_num,
+    })
+}
+
+fn parse_server_version_num(setting: &str) -> Option<u32> {
+    setting.trim().parse().ok()
+}
+
 #[derive(Debug)]
 pub struct PostgresConnectionPool {
     pool: Arc<bb8::Pool<ConnectionManager>>,
@@ -234,6 +292,7 @@ pub struct PostgresConnectionPool {
     unsupported_type_action: UnsupportedTypeAction,
     io_handle: Option<Handle>,
     schemas: Arc<TableSchemas>,
+    server_info: PostgresServerInfo,
 }
 
 impl PostgresConnectionPool {
@@ -412,13 +471,14 @@ impl PostgresConnectionPool {
             .await
             .map_err(map_pool_build_error)?;
 
-        // Verify the pool by executing a simple query
-        {
+        // Verify the pool with a query, and detect the server variant and version once
+        // so connections don't each need a `SELECT version()` round trip.
+        let server_info = {
             let conn = pool.get().await.map_err(map_pool_run_error)?;
-            conn.execute("SELECT 1", &[])
+            detect_server_info(&conn)
                 .await
-                .context(ConnectionPoolSnafu)?;
-        }
+                .context(ConnectionPoolSnafu)?
+        };
 
         Ok(PostgresConnectionPool {
             pool: Arc::new(pool),
@@ -426,7 +486,33 @@ impl PostgresConnectionPool {
             unsupported_type_action: UnsupportedTypeAction::default(),
             io_handle: None,
             schemas: Arc::default(),
+            server_info,
         })
+    }
+
+    /// The server variant (Postgres or Redshift), detected when the pool was built.
+    #[must_use]
+    pub fn variant(&self) -> PostgresVariant {
+        self.server_info.variant
+    }
+
+    /// The server's `server_version_num` (e.g. `160004` for 16.4), detected when the
+    /// pool was built. `None` on Redshift or when the server doesn't report it.
+    #[must_use]
+    pub fn server_version_num(&self) -> Option<u32> {
+        self.server_info.version_num
+    }
+
+    /// Everything detected about the server when the pool was built.
+    #[must_use]
+    pub fn server_info(&self) -> PostgresServerInfo {
+        self.server_info
+    }
+
+    /// The maximum number of connections in the pool (`connection_pool_size`, default 10).
+    #[must_use]
+    pub fn max_size(&self) -> u32 {
+        self.pool.config().max_size
     }
 
     /// Specify the action to take when an invalid type is encountered.
@@ -459,6 +545,7 @@ impl PostgresConnectionPool {
 
     fn new_connection(&self, conn: PostgresPooledConnection) -> PostgresConnection {
         PostgresConnection::new_with_schemas(conn, Arc::clone(&self.schemas))
+            .with_variant(self.server_info.variant)
     }
 
     /// Returns a direct connection to the underlying database.
@@ -702,6 +789,30 @@ impl
 mod tests {
     use super::*;
     use secrecy::ExposeSecret;
+
+    #[test]
+    fn parse_server_version_num_accepts_numbers_only() {
+        assert_eq!(parse_server_version_num("160004"), Some(160_004));
+        assert_eq!(parse_server_version_num(" 130016\n"), Some(130_016));
+        assert_eq!(parse_server_version_num("16.4"), None);
+        assert_eq!(parse_server_version_num(""), None);
+    }
+
+    #[test]
+    fn variant_from_version_string() {
+        assert_eq!(
+            PostgresVariant::from_version_string(
+                "PostgreSQL 16.4 (Debian 16.4-1.pgdg120+2) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 12.2.0-14) 12.2.0, 64-bit"
+            ),
+            PostgresVariant::Default
+        );
+        assert_eq!(
+            PostgresVariant::from_version_string(
+                "PostgreSQL 8.0.2 on i686-pc-linux-gnu, compiled by GCC gcc (GCC) 3.4.2 20041017 (Red Hat 3.4.2-6.fc3), Redshift 1.0.77467"
+            ),
+            PostgresVariant::Redshift
+        );
+    }
 
     #[tokio::test]
     async fn static_password_provider_returns_password() {
