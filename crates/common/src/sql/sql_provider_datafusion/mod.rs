@@ -19,7 +19,7 @@ use datafusion::{
     physical_plan::execution_plan::{Boundedness, EmissionType},
     sql::unparser::dialect::{DefaultDialect, Dialect},
 };
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use snafu::prelude::*;
 use std::{fmt, sync::Arc};
 use std::{
@@ -55,6 +55,9 @@ use datafusion::{
 mod expr;
 #[cfg(feature = "federation")]
 pub mod federation;
+mod partition;
+
+pub use partition::{inject_predicate, ScanPartitioner, ScanPartitions, SharedParserDialect};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -80,6 +83,8 @@ pub struct SqlTable<T: 'static, P: 'static> {
     pub table_reference: TableReference,
     dialect: Option<Arc<dyn Dialect + Send + Sync>>,
     constraints: Option<Constraints>,
+    partitioner: Option<Arc<dyn ScanPartitioner>>,
+    max_partitions: Option<usize>,
 }
 
 impl<T, P> fmt::Debug for SqlTable<T, P> {
@@ -88,6 +93,8 @@ impl<T, P> fmt::Debug for SqlTable<T, P> {
             .field("name", &self.name)
             .field("schema", &self.schema)
             .field("table_reference", &self.table_reference)
+            .field("partitioner", &self.partitioner)
+            .field("max_partitions", &self.max_partitions)
             .finish()
     }
 }
@@ -124,6 +131,8 @@ impl<T, P> SqlTable<T, P> {
             table_reference: table_reference.into(),
             dialect: None,
             constraints: None,
+            partitioner: None,
+            max_partitions: None,
         }
     }
 
@@ -162,14 +171,64 @@ impl<T, P> SqlTable<T, P> {
         &self,
         projection: Option<&Vec<usize>>,
         sql: String,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(SqlExec::new(
+    ) -> DataFusionResult<SqlExec<T, P>> {
+        SqlExec::new(
             projection,
             &self.schema(),
             Arc::clone(&self.pool),
             sql,
             self.dialect_arc(),
-        )?))
+        )
+    }
+
+    /// Splits `exec` into partitions using the table's [`ScanPartitioner`].
+    ///
+    /// Partitioning is an optimisation, so it never fails the scan: if the partitioner
+    /// errors or its predicates can't be applied, this logs a warning and returns the
+    /// single-partition `exec` unchanged.
+    async fn partition_exec(
+        &self,
+        exec: SqlExec<T, P>,
+        partitioner: &dyn ScanPartitioner,
+        target_partitions: usize,
+    ) -> SqlExec<T, P> {
+        let target = target_partitions
+            .min(self.max_partitions.unwrap_or(usize::MAX))
+            .min(partitioner.max_partitions().unwrap_or(usize::MAX));
+        if target < 2 {
+            return exec;
+        }
+
+        let predicates = match partitioner
+            .partition_predicates(&self.table_reference, target)
+            .await
+        {
+            Ok(predicates) => predicates,
+            Err(e) => {
+                tracing::warn!("Not partitioning the scan of {}: {e}", self.table_reference);
+                return exec;
+            }
+        };
+        if predicates.len() < 2 {
+            return exec;
+        }
+        if predicates.len() > target {
+            tracing::warn!(
+                "Not partitioning the scan of {}: the partitioner returned {} predicates for at most {target} partitions",
+                self.table_reference,
+                predicates.len()
+            );
+            return exec;
+        }
+
+        let partitions = ScanPartitions::new(predicates, partitioner.parser_dialect());
+        match exec.with_scan_partitions(partitions) {
+            Ok(partitioned) => partitioned,
+            Err(e) => {
+                tracing::warn!("Not partitioning the scan of {}: {e}", self.table_reference);
+                exec
+            }
+        }
     }
 
     #[must_use]
@@ -189,6 +248,29 @@ impl<T, P> SqlTable<T, P> {
     pub fn with_constraints(self, constraints: Constraints) -> Self {
         Self {
             constraints: Some(constraints),
+            ..self
+        }
+    }
+
+    /// Splits scans of this table into partitions that run in parallel, each on its own
+    /// connection. See [`ScanPartitioner`].
+    ///
+    /// Scans with a `LIMIT` are never partitioned. The partition count is at most the
+    /// session's `target_partitions`, [`SqlTable::with_max_partitions`], and the
+    /// partitioner's own [`ScanPartitioner::max_partitions`].
+    #[must_use]
+    pub fn with_partitioner(self, partitioner: Arc<dyn ScanPartitioner>) -> Self {
+        Self {
+            partitioner: Some(partitioner),
+            ..self
+        }
+    }
+
+    /// Caps the number of partitions a scan of this table is split into.
+    #[must_use]
+    pub fn with_max_partitions(self, max_partitions: usize) -> Self {
+        Self {
+            max_partitions: Some(max_partitions),
             ..self
         }
     }
@@ -243,13 +325,28 @@ impl<T, P> TableProvider for SqlTable<T, P> {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let sql = self.scan_to_sql(projection, filters, limit)?;
-        return self.create_physical_plan(projection, sql);
+        let exec = self.create_physical_plan(projection, sql)?;
+
+        // A LIMIT can't be split across range partitions, so those scans stay whole.
+        let exec = match (&self.partitioner, limit) {
+            (Some(partitioner), None) => {
+                self.partition_exec(
+                    exec,
+                    partitioner.as_ref(),
+                    state.config().target_partitions(),
+                )
+                .await
+            }
+            _ => exec,
+        };
+
+        Ok(Arc::new(exec))
     }
 }
 
@@ -303,9 +400,13 @@ pub fn project_schema_safe(
 pub struct SqlExec<T, P> {
     projected_schema: SchemaRef,
     pool: Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
+    /// The scan's SQL. Sort, limit and filter pushdown rewrite this string; partition
+    /// predicates are added on top of it in `execute`.
     sql: String,
     properties: Arc<PlanProperties>,
     dialect: Arc<dyn Dialect + Send + Sync>,
+    /// `None` = one partition running `sql` as is.
+    partitions: Option<ScanPartitions>,
 }
 
 impl<T, P> Clone for SqlExec<T, P> {
@@ -316,6 +417,7 @@ impl<T, P> Clone for SqlExec<T, P> {
             sql: self.sql.clone(),
             properties: self.properties.clone(),
             dialect: Arc::clone(&self.dialect),
+            partitions: self.partitions.clone(),
         }
     }
 }
@@ -341,7 +443,80 @@ impl<T, P> SqlExec<T, P> {
                 Boundedness::Bounded,
             )),
             dialect,
+            partitions: None,
         })
+    }
+
+    /// Returns a copy of this exec that runs one query per partition, each with that
+    /// partition's predicate added to the SQL. Fewer than two partitions turns
+    /// partitioning off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a predicate can't be injected into this exec's SQL (for
+    /// example, the SQL isn't a plain `SELECT`).
+    pub fn with_scan_partitions(&self, partitions: ScanPartitions) -> DataFusionResult<Self> {
+        let partitions = (partitions.len() >= 2).then_some(partitions);
+        if let Some(partitions) = &partitions {
+            for partition in 0..partitions.len() {
+                partitions.sql_for(&self.sql, partition)?;
+            }
+        }
+        let count = partitions.as_ref().map_or(1, ScanPartitions::len);
+
+        let mut exec = self.clone();
+        exec.partitions = partitions;
+        exec.properties = Arc::new(
+            PlanProperties::clone(&self.properties)
+                .with_partitioning(Partitioning::UnknownPartitioning(count)),
+        );
+        Ok(exec)
+    }
+
+    /// The number of partitions (queries) this exec runs.
+    #[must_use]
+    pub fn partition_count(&self) -> usize {
+        self.partitions.as_ref().map_or(1, ScanPartitions::len)
+    }
+
+    /// The partitions, if this exec is partitioned.
+    #[must_use]
+    pub fn scan_partitions(&self) -> Option<&ScanPartitions> {
+        self.partitions.as_ref()
+    }
+
+    /// The SQL that `execute(partition)` sends to the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `partition` is out of range or its predicate can't be added.
+    pub fn sql_for_partition(&self, partition: usize) -> DataFusionResult<String> {
+        match &self.partitions {
+            Some(partitions) => partitions.sql_for(&self.sql, partition),
+            None if partition == 0 => Ok(self.sql.clone()),
+            None => Err(DataFusionError::Internal(format!(
+                "Partition {partition} requested from a single-partition SqlExec"
+            ))),
+        }
+    }
+
+    /// The SQL of every partition, in partition order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a partition predicate can't be added.
+    pub fn partition_sqls(&self) -> DataFusionResult<Vec<String>> {
+        (0..self.partition_count())
+            .map(|partition| self.sql_for_partition(partition))
+            .collect()
+    }
+
+    /// A copy of this exec with different SQL and the same partitions and properties.
+    fn with_sql(&self, sql: String) -> Self {
+        Self {
+            sql,
+            ..self.clone()
+        }
     }
 
     #[must_use]
@@ -360,15 +535,23 @@ impl<T, P> SqlExec<T, P> {
 
 impl<T, P> std::fmt::Debug for SqlExec<T, P> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let sql = self.sql().unwrap_or_default();
-        write!(f, "SqlExec sql={sql}")
+        self.fmt_as(DisplayFormatType::Default, f)
     }
 }
 
 impl<T, P> DisplayAs for SqlExec<T, P> {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> std::fmt::Result {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> std::fmt::Result {
         let sql = self.sql().unwrap_or_default();
-        write!(f, "SqlExec sql={sql}")
+        let Some(partitions) = &self.partitions else {
+            return write!(f, "SqlExec sql={sql}");
+        };
+        write!(f, "SqlExec partitions={} sql={sql}", partitions.len())?;
+        if matches!(t, DisplayFormatType::Verbose) {
+            for (partition, predicate) in partitions.predicates().iter().enumerate() {
+                write!(f, " partition[{partition}]=({predicate})")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -600,13 +783,7 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
             format!("{sql} {order_by_clause}")
         };
 
-        let mut new_exec = Self {
-            projected_schema: Arc::clone(&self.projected_schema),
-            pool: Arc::clone(&self.pool),
-            sql: new_sql,
-            properties: self.properties.clone(),
-            dialect: Arc::clone(&self.dialect),
-        };
+        let mut new_exec = self.with_sql(new_sql);
 
         // Update equivalence properties to reflect the output ordering
         let eq_properties = EquivalenceProperties::new_with_orderings(
@@ -640,13 +817,16 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
             format!("{sql} LIMIT {limit}")
         };
 
-        Some(Arc::new(Self {
-            projected_schema: Arc::clone(&self.projected_schema),
-            pool: Arc::clone(&self.pool),
-            sql: new_sql,
-            properties: self.properties.clone(),
-            dialect: Arc::clone(&self.dialect),
-        }))
+        // DataFusion may treat this node's fetch as the limit of the whole query, so
+        // the LIMIT must apply to all rows, not to each partition: run one query.
+        let mut new_exec = self.with_sql(new_sql);
+        if new_exec.partitions.take().is_some() {
+            new_exec.properties = Arc::new(
+                PlanProperties::clone(&new_exec.properties)
+                    .with_partitioning(Partitioning::UnknownPartitioning(1)),
+            );
+        }
+        Some(Arc::new(new_exec))
     }
 
     fn handle_child_pushdown_result(
@@ -683,13 +863,7 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
         // Insert WHERE conditions into the SQL
         let new_sql = insert_where_clause(&self.sql, &where_clause);
 
-        let new_exec = Self {
-            projected_schema: Arc::clone(&self.projected_schema),
-            pool: Arc::clone(&self.pool),
-            sql: new_sql,
-            properties: self.properties.clone(),
-            dialect: Arc::clone(&self.dialect),
-        };
+        let new_exec = self.with_sql(new_sql);
 
         Ok(
             FilterPushdownPropagation::with_parent_pushdown_result(filter_results)
@@ -699,16 +873,25 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
 
     fn execute(
         &self,
-        _partition: usize,
+        partition: usize,
         _context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        let sql = self.sql().map_err(to_execution_error)?;
-        tracing::debug!("SqlExec sql: {sql}");
-
         let schema = self.schema();
 
-        let fut = get_stream(Arc::clone(&self.pool), sql, Arc::clone(&schema));
+        let Some(partitions) = &self.partitions else {
+            let sql = self.sql().map_err(to_execution_error)?;
+            tracing::debug!("SqlExec sql: {sql}");
+            let fut = get_stream(Arc::clone(&self.pool), sql, Arc::clone(&schema));
+            let stream = futures::stream::once(fut).try_flatten();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)));
+        };
 
+        let sql = partitions.sql_for(&self.sql, partition)?;
+        tracing::debug!(
+            "SqlExec partition {partition}/{} sql: {sql}",
+            partitions.len()
+        );
+        let fut = get_stream_holding_connection(Arc::clone(&self.pool), sql, Arc::clone(&schema));
         let stream = futures::stream::once(fut).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
@@ -724,6 +907,44 @@ pub async fn get_stream<T: 'static, P: 'static>(
     query_arrow(conn, sql, Some(projected_schema))
         .await
         .map_err(to_execution_error)
+}
+
+/// Like [`get_stream`], but the returned stream keeps its pooled connection until the
+/// stream is dropped.
+///
+/// `get_stream` gives the connection back to the pool once the query has started. For
+/// clients that queue queries on one connection (such as tokio-postgres), the next
+/// caller can then get the same connection and wait for this whole result set first.
+/// Partitions must not share a connection like that, or they run one after another.
+pub async fn get_stream_holding_connection<T: 'static, P: 'static>(
+    pool: Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
+    sql: String,
+    projected_schema: SchemaRef,
+) -> DataFusionResult<SendableRecordBatchStream> {
+    let conn = pool.connect().await.map_err(to_execution_error)?;
+
+    let stream = if let Some(sync_conn) = conn.as_sync() {
+        sync_conn
+            .query_arrow(&sql, &[], Some(projected_schema))
+            .map_err(to_execution_error)?
+    } else if let Some(async_conn) = conn.as_async() {
+        async_conn
+            .query_arrow(&sql, &[], Some(projected_schema))
+            .await
+            .map_err(to_execution_error)?
+    } else {
+        return Err(to_execution_error(
+            db_connection_pool::dbconnection::Error::UnableToDowncastConnection {},
+        ));
+    };
+
+    let schema = stream.schema();
+    let stream = stream.map(move |batch| {
+        // Owning `conn` here keeps it out of the pool until the stream is dropped.
+        let _held_connection = &conn;
+        batch
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -1480,6 +1701,259 @@ mod tests {
             let table = new_sql_table().with_constraints(constraints.clone());
 
             assert_eq!(table.constraints(), Some(&constraints));
+        }
+    }
+
+    mod partitioned_scan_tests {
+        use std::sync::Arc;
+
+        use async_trait::async_trait;
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::TableReference;
+        use datafusion::datasource::TableProvider;
+        use datafusion::error::{DataFusionError, Result as DataFusionResult};
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_expr::PhysicalSortExpr;
+        use datafusion::physical_plan::displayable;
+        use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
+        use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+        use datafusion::prelude::{col, lit, SessionConfig, SessionContext};
+        use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+
+        use crate::sql::db_connection_pool::{
+            dbconnection::DbConnection, DbConnectionPool, JoinPushDown,
+        };
+        use crate::sql::sql_provider_datafusion::{
+            ScanPartitioner, SharedParserDialect, SqlExec, SqlTable,
+        };
+
+        type Exec = SqlExec<(), &'static dyn ToString>;
+
+        struct MockConn {}
+
+        impl DbConnection<(), &'static dyn ToString> for MockConn {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        struct MockDBPool {}
+
+        #[async_trait]
+        impl DbConnectionPool<(), &'static dyn ToString> for MockDBPool {
+            async fn connect(
+                &self,
+            ) -> Result<
+                Box<dyn DbConnection<(), &'static dyn ToString>>,
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                Ok(Box::new(MockConn {}))
+            }
+
+            fn join_push_down(&self) -> JoinPushDown {
+                JoinPushDown::Disallow
+            }
+        }
+
+        /// Returns `target` range predicates on "id" (or a fixed outcome).
+        #[derive(Debug)]
+        enum MockPartitioner {
+            Ranges,
+            Fails,
+            TooMany,
+            Capped(usize),
+        }
+
+        #[async_trait]
+        impl ScanPartitioner for MockPartitioner {
+            async fn partition_predicates(
+                &self,
+                _table: &TableReference,
+                target: usize,
+            ) -> DataFusionResult<Vec<String>> {
+                match self {
+                    MockPartitioner::Fails => {
+                        Err(DataFusionError::Execution("catalog unavailable".into()))
+                    }
+                    MockPartitioner::TooMany => Ok((0..=target)
+                        .map(|i| format!("\"id\" % {} = {i}", target + 1))
+                        .collect()),
+                    MockPartitioner::Ranges | MockPartitioner::Capped(_) => Ok((0..target)
+                        .map(|i| format!("\"id\" % {target} = {i}"))
+                        .collect()),
+                }
+            }
+
+            fn max_partitions(&self) -> Option<usize> {
+                match self {
+                    MockPartitioner::Capped(max) => Some(*max),
+                    _ => None,
+                }
+            }
+
+            fn parser_dialect(&self) -> SharedParserDialect {
+                Arc::new(PostgreSqlDialect {})
+            }
+        }
+
+        fn table(partitioner: MockPartitioner) -> SqlTable<(), &'static dyn ToString> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8, false),
+            ]));
+            let pool = Arc::new(MockDBPool {})
+                as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+            SqlTable::new_with_schema("users", &pool, schema, "users")
+                .with_partitioner(Arc::new(partitioner))
+        }
+
+        async fn scan(
+            table: &SqlTable<(), &'static dyn ToString>,
+            target_partitions: usize,
+            filters: &[datafusion::logical_expr::Expr],
+            limit: Option<usize>,
+        ) -> Arc<dyn ExecutionPlan> {
+            let ctx = SessionContext::new_with_config(
+                SessionConfig::new().with_target_partitions(target_partitions),
+            );
+            table
+                .scan(&ctx.state(), None, filters, limit)
+                .await
+                .expect("scan should succeed")
+        }
+
+        fn exec(plan: &Arc<dyn ExecutionPlan>) -> &Exec {
+            plan.downcast_ref::<Exec>()
+                .expect("plan should be a SqlExec")
+        }
+
+        #[tokio::test]
+        async fn splits_into_target_partitions() {
+            let plan = scan(&table(MockPartitioner::Ranges), 3, &[], None).await;
+            assert_eq!(plan.output_partitioning().partition_count(), 3);
+            assert_eq!(
+                exec(&plan).partition_sqls().unwrap(),
+                vec![
+                    r#"SELECT * FROM users WHERE "id" % 3 = 0"#,
+                    r#"SELECT * FROM users WHERE "id" % 3 = 1"#,
+                    r#"SELECT * FROM users WHERE "id" % 3 = 2"#,
+                ]
+            );
+            assert_eq!(
+                displayable(plan.as_ref()).one_line().to_string().trim(),
+                r#"SqlExec partitions=3 sql=SELECT * FROM users"#
+            );
+        }
+
+        #[tokio::test]
+        async fn keeps_pushed_down_filters() {
+            let plan = scan(
+                &table(MockPartitioner::Ranges),
+                2,
+                &[col("name").eq(lit("a")).or(col("id").gt(lit(5_i64)))],
+                None,
+            )
+            .await;
+            let sqls = exec(&plan).partition_sqls().unwrap();
+            assert_eq!(sqls.len(), 2);
+            for (i, sql) in sqls.iter().enumerate() {
+                assert!(
+                    sql.ends_with(&format!(r#") AND ("id" % 2 = {i})"#)),
+                    "unexpected partition SQL: {sql}"
+                );
+                assert!(sql.contains("WHERE ("), "filter must stay grouped: {sql}");
+            }
+        }
+
+        #[tokio::test]
+        async fn limit_keeps_one_partition() {
+            let plan = scan(&table(MockPartitioner::Ranges), 4, &[], Some(10)).await;
+            assert_eq!(plan.output_partitioning().partition_count(), 1);
+            assert!(exec(&plan).scan_partitions().is_none());
+        }
+
+        #[tokio::test]
+        async fn one_target_partition_keeps_one_partition() {
+            let plan = scan(&table(MockPartitioner::Ranges), 1, &[], None).await;
+            assert_eq!(plan.output_partitioning().partition_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn caps_partition_count() {
+            let capped = table(MockPartitioner::Ranges).with_max_partitions(2);
+            let plan = scan(&capped, 8, &[], None).await;
+            assert_eq!(plan.output_partitioning().partition_count(), 2);
+
+            let plan = scan(&table(MockPartitioner::Capped(3)), 8, &[], None).await;
+            assert_eq!(plan.output_partitioning().partition_count(), 3);
+        }
+
+        #[tokio::test]
+        async fn partitioner_errors_fall_back_to_one_partition() {
+            let plan = scan(&table(MockPartitioner::Fails), 4, &[], None).await;
+            assert_eq!(plan.output_partitioning().partition_count(), 1);
+
+            let plan = scan(&table(MockPartitioner::TooMany), 4, &[], None).await;
+            assert_eq!(plan.output_partitioning().partition_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn with_fetch_collapses_to_one_partition() {
+            let plan = scan(&table(MockPartitioner::Ranges), 3, &[], None).await;
+            let limited = exec(&plan).with_fetch(Some(5)).expect("fetch supported");
+            assert_eq!(limited.output_partitioning().partition_count(), 1);
+            assert_eq!(limited.fetch(), Some(5));
+            assert_eq!(
+                exec(&limited).partition_sqls().unwrap(),
+                vec![r#"SELECT * FROM users LIMIT 5"#]
+            );
+        }
+
+        #[tokio::test]
+        async fn sort_pushdown_keeps_partitions() {
+            let plan = scan(&table(MockPartitioner::Ranges), 2, &[], None).await;
+            let order = vec![PhysicalSortExpr {
+                expr: Arc::new(Column::new("id", 0)),
+                options: SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            }];
+            let SortOrderPushdownResult::Inexact { inner } =
+                exec(&plan).try_pushdown_sort(&order).unwrap()
+            else {
+                panic!("expected Inexact sort pushdown");
+            };
+            assert_eq!(inner.output_partitioning().partition_count(), 2);
+            for (i, sql) in exec(&inner).partition_sqls().unwrap().iter().enumerate() {
+                assert_eq!(
+                    sql,
+                    &format!(
+                        r#"SELECT * FROM users WHERE "id" % 2 = {i} ORDER BY id ASC NULLS LAST"#
+                    )
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn execute_rejects_unknown_partition() {
+            let plan = scan(&table(MockPartitioner::Ranges), 2, &[], None).await;
+            assert!(plan.execute(2, Arc::new(TaskContext::default())).is_err());
+        }
+
+        #[tokio::test]
+        async fn single_partition_display_is_unchanged() {
+            let plan = scan(&table(MockPartitioner::Ranges), 1, &[], None).await;
+            assert_eq!(
+                displayable(plan.as_ref()).one_line().to_string().trim(),
+                r#"SqlExec sql=SELECT * FROM users"#
+            );
         }
     }
 }
