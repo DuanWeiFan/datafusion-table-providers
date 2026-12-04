@@ -166,10 +166,13 @@ pub trait DbConnection<T, P>: Send {
 
     /// Called instead of a plain drop when a query on this connection was abandoned
     /// before its results were fully read (for example, a partition stream was
-    /// dropped early). Implementations can cancel the server-side query here.
+    /// dropped early). Implementations can cancel the server-side query here, then
+    /// run `cleanup` (for example `ROLLBACK`) before the connection is reused.
     ///
-    /// The default just drops the connection.
-    fn abandon(self: Box<Self>) {}
+    /// The default just drops the connection and ignores `cleanup`.
+    fn abandon(self: Box<Self>, cleanup: Vec<String>) {
+        let _ = cleanup;
+    }
 }
 
 pub async fn get_tables<T: 'static, P: 'static>(

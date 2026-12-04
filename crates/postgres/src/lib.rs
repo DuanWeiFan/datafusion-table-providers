@@ -140,6 +140,10 @@ pub enum PostgresScanPartitioning {
     /// Ranges of physical pages (`ctid`); see [`partition::PgCtidPartitioner`].
     /// Needs Postgres 14+; ignored on older servers and on Redshift.
     Ctid,
+    /// Ranges of a single-column primary key; see
+    /// [`partition::PgPrimaryKeyPartitioner`]. Works on any Postgres version; needs
+    /// `pg_stats` (or an integer key) for its cut points.
+    PrimaryKey,
 }
 
 impl std::str::FromStr for PostgresScanPartitioning {
@@ -149,27 +153,51 @@ impl std::str::FromStr for PostgresScanPartitioning {
         match s.trim().to_ascii_lowercase().as_str() {
             "none" | "off" => Ok(Self::None),
             "ctid" => Ok(Self::Ctid),
+            "primary_key" | "pk" => Ok(Self::PrimaryKey),
             other => Err(format!(
-                "unknown scan_partitioning {other:?}; expected \"none\" or \"ctid\""
+                "unknown scan_partitioning {other:?}; expected \"none\", \"ctid\" or \"primary_key\""
             )),
         }
     }
 }
 
-/// Applies a scan partitioning mode to a Postgres `SqlTable`.
+/// Scan partitioning settings for the tables a factory creates.
+#[derive(Debug, Clone, Copy)]
+struct ScanPartitioningOptions {
+    mode: PostgresScanPartitioning,
+    max_partitions: Option<usize>,
+    snapshot: bool,
+}
+
+impl Default for ScanPartitioningOptions {
+    fn default() -> Self {
+        Self {
+            mode: PostgresScanPartitioning::default(),
+            max_partitions: None,
+            // Without a shared snapshot, rows updated during a scan can be missed or
+            // returned twice, so consistency is the default.
+            snapshot: true,
+        }
+    }
+}
+
+/// Applies scan partitioning options to a Postgres `SqlTable`.
 fn with_scan_partitioning(
     table: SqlTable<PostgresPooledConnection, &'static (dyn ToSql + Sync)>,
     pool: &Arc<PostgresConnectionPool>,
-    mode: PostgresScanPartitioning,
-    max_partitions: Option<usize>,
+    options: ScanPartitioningOptions,
 ) -> SqlTable<PostgresPooledConnection, &'static (dyn ToSql + Sync)> {
-    let table = match mode {
+    let table = match options.mode {
         PostgresScanPartitioning::None => return table,
         PostgresScanPartitioning::Ctid => table.with_partitioner(Arc::new(
-            partition::PgCtidPartitioner::new(Arc::clone(pool)),
+            partition::PgCtidPartitioner::new(Arc::clone(pool)).with_snapshot(options.snapshot),
+        )),
+        PostgresScanPartitioning::PrimaryKey => table.with_partitioner(Arc::new(
+            partition::PgPrimaryKeyPartitioner::new(Arc::clone(pool))
+                .with_snapshot(options.snapshot),
         )),
     };
-    match max_partitions {
+    match options.max_partitions {
         Some(max) => table.with_max_partitions(max),
         None => table,
     }
@@ -177,8 +205,7 @@ fn with_scan_partitioning(
 
 pub struct PostgresTableFactory {
     pool: Arc<PostgresConnectionPool>,
-    scan_partitioning: PostgresScanPartitioning,
-    max_scan_partitions: Option<usize>,
+    scan_partitioning: ScanPartitioningOptions,
 }
 
 impl PostgresTableFactory {
@@ -186,8 +213,7 @@ impl PostgresTableFactory {
     pub fn new(pool: Arc<PostgresConnectionPool>) -> Self {
         Self {
             pool,
-            scan_partitioning: PostgresScanPartitioning::None,
-            max_scan_partitions: None,
+            scan_partitioning: ScanPartitioningOptions::default(),
         }
     }
 
@@ -199,14 +225,27 @@ impl PostgresTableFactory {
     /// (when the federation optimizer is registered) run as one query.
     #[must_use]
     pub fn with_scan_partitioning(mut self, mode: PostgresScanPartitioning) -> Self {
-        self.scan_partitioning = mode;
+        self.scan_partitioning.mode = mode;
         self
     }
 
     /// Caps the number of partitions per scan.
     #[must_use]
     pub fn with_max_scan_partitions(mut self, max: usize) -> Self {
-        self.max_scan_partitions = Some(max);
+        self.scan_partitioning.max_partitions = Some(max);
+        self
+    }
+
+    /// Whether all partitions of a scan read one snapshot of the table, exported by a
+    /// coordinator connection held while the scan runs. **On by default.**
+    ///
+    /// Turning it off saves that connection, but each partition then reads its own
+    /// snapshot, so rows updated during the scan can be missed or returned twice. Only
+    /// turn it off for tables that aren't updated while they're read, or where shared
+    /// snapshots don't work (such as PgBouncer in transaction mode).
+    #[must_use]
+    pub fn with_scan_snapshot(mut self, snapshot: bool) -> Self {
+        self.scan_partitioning.snapshot = snapshot;
         self
     }
 
@@ -224,7 +263,6 @@ impl PostgresTableFactory {
                 .with_dialect(Arc::new(PostgreSqlDialect {})),
             &self.pool,
             self.scan_partitioning,
-            self.max_scan_partitions,
         ));
 
         #[cfg(feature = "federation")]
@@ -336,6 +374,18 @@ impl TableProviderFactory for PostgresTableProviderFactory {
             })
             .transpose()?;
 
+        let scan_snapshot = options
+            .remove("scan_snapshot")
+            .map(|value| match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "on" | "1" => Ok(true),
+                "false" | "off" | "0" => Ok(false),
+                other => Err(DataFusionError::Plan(format!(
+                    "invalid scan_snapshot {other:?}; expected true or false"
+                ))),
+            })
+            .transpose()?
+            .unwrap_or(true);
+
         let params = to_secret_map(options);
 
         let pool = Arc::new(
@@ -396,8 +446,11 @@ impl TableProviderFactory for PostgresTableProviderFactory {
             SqlTable::new_with_schema("postgres", &dyn_pool, Arc::clone(&schema), name)
                 .with_dialect(Arc::new(PostgreSqlDialect {})),
             &pool,
-            scan_partitioning,
-            max_scan_partitions,
+            ScanPartitioningOptions {
+                mode: scan_partitioning,
+                max_partitions: max_scan_partitions,
+                snapshot: scan_snapshot,
+            },
         ));
 
         #[cfg(feature = "federation")]
