@@ -140,7 +140,7 @@ With `CREATE EXTERNAL TABLE`, use the options `scan_partitioning 'ctid'` and `ma
 - The partition count is the smallest of: the session's `target_partitions`, `connection_pool_size - 1`, `max_scan_partitions`, and one partition per 1024 pages (8 MiB) of table. Raise `connection_pool_size` (default 10) for more partitions.
 - Partitions only plain tables and materialized views, on Postgres 14+ (TID Range Scan). Redshift, older servers, views, and partitioned parent tables use one query.
 - Scans with a `LIMIT` use one query.
-- Each partition reads its own snapshot, so rows changed during the scan may be missed (never duplicated). Output has no global order unless the query sorts it.
+- Each partition reads its own snapshot. An `UPDATE` writes a new copy of the row, possibly on a page in another partition's range, so rows updated during the scan may be missed or returned twice. Only partition scans of tables that aren't being updated. Output has no global order unless the query sorts it.
 - Dropping a query early cancels the partitions' server-side queries.
 
 ### ClickHouse

@@ -38,9 +38,11 @@ const MIN_SERVER_VERSION_NUM: u32 = 140_000;
 /// query.
 ///
 /// The first range has no lower bound and the last has no upper bound, so rows on
-/// pages added after the table size was read are still returned. Without snapshot
-/// mode, each partition sees its own snapshot of the table: rows changed during the
-/// scan may be missed, but never returned twice.
+/// pages added after the table size was read are still returned. Each partition
+/// sees its own snapshot of the table, and an `UPDATE` writes the new row version
+/// wherever there's room, possibly in another partition's range. So a row updated
+/// during the scan may be missed (new version in a range read before the update) or
+/// returned twice (old version read before the update, new version read after it).
 #[derive(Debug)]
 pub struct PgCtidPartitioner {
     pool: Arc<PostgresConnectionPool>,
