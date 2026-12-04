@@ -26,6 +26,7 @@ use rust_decimal::Decimal;
 use sea_query::{Alias, ColumnType, SeaRc};
 use snafu::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio_postgres::binary_copy::BinaryCopyOutRow;
 use tokio_postgres::types::FromSql;
 use tokio_postgres::types::Kind;
 use tokio_postgres::{types::Type, Row};
@@ -261,6 +262,64 @@ macro_rules! handle_composite_types {
     }
 }
 
+/// Appends a null to the field builder at `$idx`, picking the builder type from
+/// `$field_type`. Arrow requires every field builder of a struct to get a value (null
+/// or not) for each struct row, including null rows.
+macro_rules! append_null_to_field {
+    ($field_type:expr, $pg_type:expr, $builder:expr, $idx:expr, $($DataType:ident => $BuilderType:ty),*) => {
+        match $field_type {
+            $(
+                DataType::$DataType => {
+                    let Some(field_builder) = $builder.field_builder::<$BuilderType>($idx) else {
+                        return FailedToDowncastBuilderSnafu {
+                            postgres_type: format!("{}", $pg_type),
+                        }
+                        .fail();
+                    };
+                    field_builder.append_null();
+                }
+            )*
+            _ => unimplemented!("Unsupported field type {:?}", $field_type),
+        }
+    };
+}
+
+/// Appends a null struct row for a NULL composite value: a null in every field builder
+/// (types from the composite's `$pg_fields`), then a null struct entry.
+macro_rules! append_null_composite {
+    ($pg_fields:expr, $struct_builder:expr) => {{
+        for (idx, field) in $pg_fields.iter().enumerate() {
+            let field_name = field.name();
+            let Some(field_type) = map_column_type_to_data_type(field.type_(), field_name)? else {
+                return UnsupportedDataTypeSnafu {
+                    data_type: field.type_().to_string(),
+                    field_name: field_name.to_string(),
+                }
+                .fail();
+            };
+            append_null_to_field!(
+                field_type,
+                field.type_(),
+                $struct_builder,
+                idx,
+                Boolean => BooleanBuilder,
+                Int8 => Int8Builder,
+                Int16 => Int16Builder,
+                Int32 => Int32Builder,
+                Int64 => Int64Builder,
+                UInt32 => UInt32Builder,
+                Float32 => Float32Builder,
+                Float64 => Float64Builder,
+                Binary => BinaryBuilder,
+                LargeBinary => LargeBinaryBuilder,
+                Utf8 => StringBuilder,
+                LargeUtf8 => LargeStringBuilder
+            );
+        }
+        $struct_builder.append_null();
+    }};
+}
+
 /// Appends every field of a `CompositeType` value into `$struct_builder`'s field builders
 /// (a single struct row). The caller is responsible for the matching
 /// `$struct_builder.append(...)` validity call. Shared by the top-level composite column
@@ -302,14 +361,97 @@ macro_rules! append_composite_fields_to_struct {
     }};
 }
 
+/// A row that the Arrow conversion can read: a query result row ([`Row`]) or a row
+/// decoded from binary `COPY` output ([`BinaryCopyOutRow`]). Both decode values with
+/// the same [`FromSql`] implementations.
+pub trait PgRow {
+    /// Reads column `idx` as `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `idx` is out of range or the value can't be read as `T`.
+    fn try_get<'a, T: FromSql<'a>>(
+        &'a self,
+        idx: usize,
+    ) -> std::result::Result<T, tokio_postgres::Error>;
+}
+
+impl PgRow for Row {
+    fn try_get<'a, T: FromSql<'a>>(
+        &'a self,
+        idx: usize,
+    ) -> std::result::Result<T, tokio_postgres::Error> {
+        Row::try_get(self, idx)
+    }
+}
+
+impl PgRow for BinaryCopyOutRow {
+    fn try_get<'a, T: FromSql<'a>>(
+        &'a self,
+        idx: usize,
+    ) -> std::result::Result<T, tokio_postgres::Error> {
+        BinaryCopyOutRow::try_get(self, idx)
+    }
+}
+
+/// A result column's name and Postgres type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgColumn {
+    name: String,
+    type_: Type,
+}
+
+impl PgColumn {
+    #[must_use]
+    pub fn new(name: impl Into<String>, type_: Type) -> Self {
+        Self {
+            name: name.into(),
+            type_,
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn type_(&self) -> &Type {
+        &self.type_
+    }
+
+    /// The columns of a query result row.
+    #[must_use]
+    pub fn from_row(row: &Row) -> Vec<Self> {
+        row.columns()
+            .iter()
+            .map(|column| Self::new(column.name(), column.type_().clone()))
+            .collect()
+    }
+}
+
 /// Converts Postgres `Row`s to an Arrow `RecordBatch`. Assumes that all rows have the same schema and
 /// sets the schema based on the first row.
 ///
 /// # Errors
 ///
 /// Returns an error if there is a failure in converting the rows to a `RecordBatch`.
-#[allow(clippy::too_many_lines)]
 pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Result<RecordBatch> {
+    let columns = rows.first().map(PgColumn::from_row).unwrap_or_default();
+    pg_rows_to_arrow(rows, &columns, projected_schema)
+}
+
+/// Converts Postgres rows to an Arrow `RecordBatch`, given the result's `columns`.
+///
+/// # Errors
+///
+/// Returns an error if there is a failure in converting the rows to a `RecordBatch`.
+#[allow(clippy::too_many_lines)]
+pub fn pg_rows_to_arrow<R: PgRow>(
+    rows: &[R],
+    columns: &[PgColumn],
+    projected_schema: &Option<SchemaRef>,
+) -> Result<RecordBatch> {
     let mut arrow_fields: Vec<Option<Field>> = Vec::new();
     let mut arrow_columns_builders: Vec<Option<Box<dyn ArrayBuilder>>> = Vec::new();
     let mut postgres_types: Vec<Type> = Vec::new();
@@ -318,8 +460,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
     let mut projected_json_complex_fields: Vec<Option<Arc<Field>>> = Vec::new();
 
     if !rows.is_empty() {
-        let row = &rows[0];
-        for column in row.columns() {
+        for column in columns {
             let column_name = column.name();
             let column_type = column.type_();
             let projected_json_complex_field =
@@ -426,7 +567,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         .fail();
                     };
                     let v = row
-                        .try_get::<usize, Option<XidFromSql>>(i)
+                        .try_get::<Option<XidFromSql>>(i)
                         .with_context(|_| FailedToGetRowValueSnafu { pg_type: Type::XID })?;
 
                     match v {
@@ -489,11 +630,11 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         .fail();
                     };
-                    let v = row
-                        .try_get::<usize, Option<MoneyFromSql>>(i)
-                        .with_context(|_| FailedToGetRowValueSnafu {
+                    let v = row.try_get::<Option<MoneyFromSql>>(i).with_context(|_| {
+                        FailedToGetRowValueSnafu {
                             pg_type: Type::MONEY,
-                        })?;
+                        }
+                    })?;
 
                     match v {
                         Some(v) => {
@@ -513,11 +654,11 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         .fail();
                     };
-                    let v = row
-                        .try_get::<usize, Option<JsonbRawString>>(i)
-                        .with_context(|_| FailedToGetRowValueSnafu {
+                    let v = row.try_get::<Option<JsonbRawString>>(i).with_context(|_| {
+                        FailedToGetRowValueSnafu {
                             pg_type: postgres_type.clone(),
-                        })?;
+                        }
+                    })?;
 
                     match v {
                         Some(v) => builder.append_value(v.0),
@@ -538,7 +679,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         .fail();
                     };
                     let v = row
-                        .try_get::<usize, Option<chrono::NaiveTime>>(i)
+                        .try_get::<Option<chrono::NaiveTime>>(i)
                         .with_context(|_| FailedToGetRowValueSnafu {
                             pg_type: Type::TIME,
                         })?;
@@ -567,7 +708,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         .fail();
                     };
 
-                    let v = row.try_get::<usize, Option<Point>>(i).with_context(|_| {
+                    let v = row.try_get::<Option<Point>>(i).with_context(|_| {
                         FailedToGetRowValueSnafu {
                             pg_type: Type::POINT,
                         }
@@ -750,11 +891,11 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         .fail();
                     };
-                    let v = row
-                        .try_get::<usize, Option<SystemTime>>(i)
-                        .with_context(|_| FailedToGetRowValueSnafu {
+                    let v = row.try_get::<Option<SystemTime>>(i).with_context(|_| {
+                        FailedToGetRowValueSnafu {
                             pg_type: Type::TIMESTAMP,
-                        })?;
+                        }
+                    })?;
 
                     match v {
                         Some(v) => {
@@ -770,11 +911,11 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                     }
                 }
                 Type::TIMESTAMPTZ => {
-                    let v = row
-                        .try_get::<usize, Option<DateTime<Utc>>>(i)
-                        .with_context(|_| FailedToGetRowValueSnafu {
+                    let v = row.try_get::<Option<DateTime<Utc>>>(i).with_context(|_| {
+                        FailedToGetRowValueSnafu {
                             pg_type: Type::TIMESTAMPTZ,
-                        })?;
+                        }
+                    })?;
 
                     let timestamptz_builder = builder.get_or_insert_with(|| {
                         Box::new(TimestampNanosecondBuilder::new().with_timezone("UTC"))
@@ -823,7 +964,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         .fail();
                     };
-                    let v = row.try_get::<usize, Option<chrono::NaiveDate>>(i).context(
+                    let v = row.try_get::<Option<chrono::NaiveDate>>(i).context(
                         FailedToGetRowValueSnafu {
                             pg_type: Type::DATE,
                         },
@@ -844,11 +985,11 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         .fail();
                     };
-                    let v = row.try_get::<usize, Option<uuid::Uuid>>(i).context(
-                        FailedToGetRowValueSnafu {
-                            pg_type: Type::UUID,
-                        },
-                    )?;
+                    let v =
+                        row.try_get::<Option<uuid::Uuid>>(i)
+                            .context(FailedToGetRowValueSnafu {
+                                pg_type: Type::UUID,
+                            })?;
 
                     match v {
                         Some(v) => builder.append_value(v.to_string()),
@@ -937,7 +1078,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         .fail();
                     };
-                    let v = row.try_get::<usize, Option<GeometryFromSql>>(i).context(
+                    let v = row.try_get::<Option<GeometryFromSql>>(i).context(
                         FailedToGetRowValueSnafu {
                             pg_type: postgres_type.clone(),
                         },
@@ -988,7 +1129,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         .fail();
                     };
-                    let v = row.try_get::<usize, Option<SuperRawString>>(i).context(
+                    let v = row.try_get::<Option<SuperRawString>>(i).context(
                         FailedToGetRowValueSnafu {
                             pg_type: postgres_type.clone(),
                         },
@@ -1018,11 +1159,11 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                             .fail();
                         };
 
-                        let v = row
-                            .try_get::<usize, Option<Vec<CompositeType>>>(i)
-                            .context(FailedToGetRowValueSnafu {
+                        let v = row.try_get::<Option<Vec<CompositeType>>>(i).context(
+                            FailedToGetRowValueSnafu {
                                 pg_type: postgres_type.clone(),
-                            })?;
+                            },
+                        )?;
 
                         let Some(composites) = v else {
                             list_builder.append_null();
@@ -1036,7 +1177,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                         }
                         list_builder.append(true);
                     }
-                    Kind::Composite(_) => {
+                    Kind::Composite(ref composite_fields) => {
                         let Some(builder) = builder else {
                             return NoBuilderForIndexSnafu { index: i }.fail();
                         };
@@ -1048,14 +1189,14 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                             .fail();
                         };
 
-                        let v = row.try_get::<usize, Option<CompositeType>>(i).context(
+                        let v = row.try_get::<Option<CompositeType>>(i).context(
                             FailedToGetRowValueSnafu {
                                 pg_type: postgres_type.clone(),
                             },
                         )?;
 
                         let Some(composite_type) = v else {
-                            builder.append_null();
+                            append_null_composite!(composite_fields, builder);
                             continue;
                         };
 
@@ -1077,7 +1218,7 @@ pub fn rows_to_arrow(rows: &[Row], projected_schema: &Option<SchemaRef>) -> Resu
                             .fail();
                         };
 
-                        let v = row.try_get::<usize, Option<EnumValueFromSql>>(i).context(
+                        let v = row.try_get::<Option<EnumValueFromSql>>(i).context(
                             FailedToGetRowValueSnafu {
                                 pg_type: postgres_type.clone(),
                             },

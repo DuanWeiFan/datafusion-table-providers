@@ -123,6 +123,11 @@ path = "examples/postgres.rs"
 required-features = ["postgres"]
 
 [[example]]
+name = "postgres_read_bench"
+path = "examples/postgres_read_bench.rs"
+required-features = ["postgres"]
+
+[[example]]
 name = "mysql"
 path = "examples/mysql.rs"
 required-features = ["mysql"]

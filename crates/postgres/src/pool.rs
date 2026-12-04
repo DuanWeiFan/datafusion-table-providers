@@ -1,4 +1,6 @@
-use crate::conn::{PostgresConnection, PostgresPooledConnection, PostgresVariant};
+use crate::conn::{
+    PostgresConnection, PostgresPooledConnection, PostgresReadMode, PostgresVariant,
+};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::TableReference;
 use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::Arc};
@@ -295,6 +297,7 @@ pub struct PostgresConnectionPool {
     server_info: PostgresServerInfo,
     /// The pool's TLS settings, used to send cancel requests for abandoned queries.
     tls: CancelTls,
+    read_mode: PostgresReadMode,
 }
 
 /// [`MakeTlsConnector`] doesn't implement `Debug`, which the pool derives.
@@ -466,6 +469,16 @@ impl PostgresConnectionPool {
         }
         let error_sink = PostgresErrorSink::new();
 
+        let read_mode = match params.get("read_mode").map(SecretBox::expose_secret) {
+            Some(mode) => mode.parse::<PostgresReadMode>().map_err(|_| {
+                InvalidParameterSnafu {
+                    parameter_name: "read_mode".to_string(),
+                }
+                .build()
+            })?,
+            None => PostgresReadMode::default(),
+        };
+
         let mut connection_pool_size = 10; // The BB8 default is 10
         if let Some(pg_pool_size) = params
             .get("connection_pool_size")
@@ -500,6 +513,7 @@ impl PostgresConnectionPool {
             schemas: Arc::default(),
             server_info,
             tls: CancelTls(connector),
+            read_mode,
         })
     }
 
@@ -560,6 +574,22 @@ impl PostgresConnectionPool {
         PostgresConnection::new_with_schemas(conn, Arc::clone(&self.schemas))
             .with_variant(self.server_info.variant)
             .with_cancel_on_abandon(self.tls.0.clone())
+            .with_read_mode(self.read_mode)
+    }
+
+    /// Sets how results of queries without parameters are read (default
+    /// [`PostgresReadMode::Query`]). Also settable with the `read_mode` pool parameter
+    /// (`query` or `copy`).
+    #[must_use]
+    pub fn with_read_mode(mut self, read_mode: PostgresReadMode) -> Self {
+        self.read_mode = read_mode;
+        self
+    }
+
+    /// How results of queries without parameters are read.
+    #[must_use]
+    pub fn read_mode(&self) -> PostgresReadMode {
+        self.read_mode
     }
 
     /// Returns a direct connection to the underlying database.
@@ -803,6 +833,20 @@ impl
 mod tests {
     use super::*;
     use secrecy::ExposeSecret;
+
+    #[test]
+    fn read_mode_parses() {
+        assert_eq!(
+            "copy".parse::<PostgresReadMode>(),
+            Ok(PostgresReadMode::Copy)
+        );
+        assert_eq!(
+            " Query ".parse::<PostgresReadMode>(),
+            Ok(PostgresReadMode::Query)
+        );
+        assert!("binary".parse::<PostgresReadMode>().is_err());
+        assert_eq!(PostgresReadMode::default(), PostgresReadMode::Query);
+    }
 
     #[test]
     fn parse_server_version_num_accepts_numbers_only() {
