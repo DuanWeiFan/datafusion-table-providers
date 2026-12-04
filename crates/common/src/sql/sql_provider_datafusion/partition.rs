@@ -14,11 +14,13 @@
 //! `ORDER BY` pushed down into the scan, and DataFusion merges the partitions.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use datafusion::common::TableReference;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::TaskContext;
 use datafusion::sql::sqlparser::{
     ast::{BinaryOperator, Expr as SqlExpr, SetExpr, Statement},
     dialect::{Dialect as ParserDialect, GenericDialect},
@@ -54,13 +56,15 @@ pub trait ScanPartitioner: Send + Sync + fmt::Debug {
         Arc::new(GenericDialect {})
     }
 
-    /// Called once per partitioned scan, after the predicates were chosen. Return a
-    /// [`ScanSession`] to run statements around every partition's query, for example
-    /// so all partitions read the same snapshot. The default returns `None`.
+    /// Called once each time a partitioned scan runs, when its first partition starts
+    /// (not at planning time). Return a [`ScanSession`] to run statements around every
+    /// partition's query, for example so all partitions read the same snapshot. The
+    /// default returns `None`.
     ///
     /// # Errors
     ///
-    /// An error makes the scan run as one query instead.
+    /// An error fails every partition of that run. By the time a scan runs, its
+    /// partition count is fixed, so it can't fall back to one query.
     async fn begin_scan(
         &self,
         _table: &TableReference,
@@ -70,7 +74,8 @@ pub trait ScanPartitioner: Send + Sync + fmt::Debug {
 }
 
 /// Statements run on each partition's connection around its query. The session lives
-/// until every partition of the scan has finished (or was dropped).
+/// until every partition of the run has finished or was dropped, or until the plan is
+/// dropped or run again, whichever comes first.
 pub trait ScanSession: Send + Sync + fmt::Debug {
     /// Run before the partition's query, in order.
     fn partition_prelude(&self) -> Vec<String>;
@@ -88,14 +93,14 @@ pub trait ScanSession: Send + Sync + fmt::Debug {
 pub struct ScanPartitions {
     predicates: Arc<[String]>,
     parser_dialect: SharedParserDialect,
-    session: Option<Arc<dyn ScanSession>>,
+    sessions: Option<Arc<ScanSessionStarter>>,
 }
 
 impl fmt::Debug for ScanPartitions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScanPartitions")
             .field("predicates", &self.predicates)
-            .field("session", &self.session)
+            .field("sessions", &self.sessions)
             .finish_non_exhaustive()
     }
 }
@@ -106,21 +111,36 @@ impl ScanPartitions {
         Self {
             predicates: predicates.into(),
             parser_dialect,
-            session: None,
+            sessions: None,
         }
     }
 
-    /// Runs `session`'s statements around every partition's query.
+    /// Starts `partitioner`'s [`ScanSession`] for `table` each time the scan runs
+    /// (see [`ScanPartitioner::begin_scan`]), and runs its statements around every
+    /// partition's query.
     #[must_use]
-    pub fn with_session(mut self, session: Arc<dyn ScanSession>) -> Self {
-        self.session = Some(session);
+    pub fn with_sessions_from(
+        mut self,
+        partitioner: Arc<dyn ScanPartitioner>,
+        table: TableReference,
+    ) -> Self {
+        let partitions = self.predicates.len();
+        self.sessions = Some(Arc::new(ScanSessionStarter {
+            partitioner,
+            table,
+            partitions,
+            current: Mutex::default(),
+        }));
         self
     }
 
-    /// The session wrapped around each partition's query, if any.
-    #[must_use]
-    pub fn session(&self) -> Option<&Arc<dyn ScanSession>> {
-        self.session.as_ref()
+    /// Joins the run that `context` belongs to, so `partition` shares its session
+    /// with the run's other partitions. Hold the returned lease until the partition
+    /// is done. `None` when the scan has no sessions.
+    pub(crate) fn lease_session(&self, context: &Arc<TaskContext>) -> Option<SessionLease> {
+        self.sessions
+            .as_ref()
+            .map(|starter| ScanSessionStarter::lease(starter, context))
     }
 
     /// The number of partitions.
@@ -154,6 +174,138 @@ impl ScanPartitions {
             ))
         })?;
         inject_predicate(base_sql, predicate, self.parser_dialect.as_ref())
+    }
+}
+
+/// Starts a partitioner's [`ScanSession`] when a partitioned scan runs, once per run.
+///
+/// A run is identified by its [`TaskContext`]: DataFusion passes the same one to every
+/// partition of one execution, and a new one to each execution. So all partitions of
+/// a run share one session (one snapshot), and running the plan again starts a fresh
+/// one. The session starts on the first partition's first poll, not at planning time,
+/// so planning (or `EXPLAIN`) never opens a transaction.
+pub(crate) struct ScanSessionStarter {
+    partitioner: Arc<dyn ScanPartitioner>,
+    table: TableReference,
+    /// Partitions per run.
+    partitions: usize,
+    /// The latest run. Held so partitions that a consumer runs one after another still
+    /// share it; released once all of its partitions are done.
+    current: Mutex<Option<CurrentRun>>,
+}
+
+impl fmt::Debug for ScanSessionStarter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanSessionStarter")
+            .field("partitioner", &self.partitioner)
+            .field("table", &self.table)
+            .finish_non_exhaustive()
+    }
+}
+
+struct CurrentRun {
+    context: Weak<TaskContext>,
+    run: Arc<ScanRun>,
+}
+
+/// What `begin_scan` returned, with an error kept as its message so every partition of
+/// the run can report it.
+type StartedSession = Result<Option<Arc<dyn ScanSession>>, String>;
+
+/// One execution of a partitioned scan.
+struct ScanRun {
+    /// `None` until the first partition starts the session.
+    session: futures::lock::Mutex<Option<StartedSession>>,
+    /// Partitions of this run that haven't been dropped yet.
+    remaining: AtomicUsize,
+}
+
+impl ScanSessionStarter {
+    fn lease(starter: &Arc<Self>, context: &Arc<TaskContext>) -> SessionLease {
+        let mut current = starter
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let run = match current.as_ref() {
+            Some(current) if Weak::ptr_eq(&current.context, &Arc::downgrade(context)) => {
+                Arc::clone(&current.run)
+            }
+            _ => {
+                let run = Arc::new(ScanRun {
+                    session: futures::lock::Mutex::new(None),
+                    remaining: AtomicUsize::new(starter.partitions),
+                });
+                *current = Some(CurrentRun {
+                    context: Arc::downgrade(context),
+                    run: Arc::clone(&run),
+                });
+                run
+            }
+        };
+        SessionLease {
+            starter: Arc::clone(starter),
+            run,
+        }
+    }
+
+    /// Forgets `run` if it's still the current one.
+    fn release(&self, run: &Arc<ScanRun>) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.run, run))
+        {
+            *current = None;
+        }
+    }
+}
+
+/// One partition's share of a run's [`ScanSession`]. Dropping the last lease of a run
+/// (with the plan no longer holding it) ends the session.
+pub(crate) struct SessionLease {
+    starter: Arc<ScanSessionStarter>,
+    run: Arc<ScanRun>,
+}
+
+impl SessionLease {
+    /// The run's session, starting it if this is the run's first partition to ask.
+    pub(crate) async fn session(&self) -> DataFusionResult<Option<Arc<dyn ScanSession>>> {
+        let mut session = self.run.session.lock().await;
+        if session.is_none() {
+            *session = Some(
+                self.starter
+                    .partitioner
+                    .begin_scan(&self.starter.table)
+                    .await
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        match session.as_ref() {
+            Some(Ok(session)) => Ok(session.clone()),
+            Some(Err(e)) => Err(DataFusionError::Execution(format!(
+                "Couldn't start the scan session for {}: {e}",
+                self.starter.table
+            ))),
+            None => Err(DataFusionError::Internal(
+                "scan session missing".to_string(),
+            )),
+        }
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        // A partition run twice in one run would take the count below zero; stop at 0.
+        let previous = self
+            .run
+            .remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if previous == Ok(1) {
+            self.starter.release(&self.run);
+        }
     }
 }
 

@@ -416,6 +416,39 @@ async fn assert_no_open_transactions(pool: &PostgresConnectionPool) {
     }
 }
 
+/// Runs `plan`'s scan partition by partition: starts partition 0 and reads one batch
+/// (so a snapshot scan has taken its snapshot), runs `insert`, then reads everything.
+/// Returns the number of rows read. New rows go to the last partition (highest keys).
+async fn rows_inserting_mid_run(
+    plan: &Arc<dyn ExecutionPlan>,
+    ctx: &SessionContext,
+    pool: &PostgresConnectionPool,
+    insert: &str,
+) -> usize {
+    let exec = find_sql_exec(plan);
+    let task_ctx = ctx.task_ctx();
+    let mut first = exec.execute(0, Arc::clone(&task_ctx)).expect("execute");
+    let mut rows = first
+        .next()
+        .await
+        .expect("a batch")
+        .expect("first batch")
+        .num_rows();
+    execute(pool, insert).await;
+    while let Some(batch) = first.next().await {
+        rows += batch.expect("batch").num_rows();
+    }
+    for partition in 1..exec.properties().partitioning.partition_count() {
+        let mut stream = exec
+            .execute(partition, Arc::clone(&task_ctx))
+            .expect("execute");
+        while let Some(batch) = stream.next().await {
+            rows += batch.expect("batch").num_rows();
+        }
+    }
+    rows
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_postgres_primary_key_partitions_and_snapshots() {
     let port = crate::get_random_port();
@@ -521,9 +554,10 @@ async fn test_postgres_primary_key_partitions_and_snapshots() {
         Some(1)
     );
 
-    // Snapshot mode: rows committed after planning aren't seen by any partition. (The
-    // primary-key partitioner works on every Postgres version; snapshots only apply to
-    // partitioned scans, since a single query is consistent by itself.)
+    // Snapshot mode: once a run's first partition has started, rows committed later
+    // aren't seen by any partition of that run. (The primary-key partitioner works on
+    // every Postgres version; snapshots only apply to partitioned scans, since a single
+    // query is consistent by itself.)
     let snap_ctx = make_ctx(TARGET_PARTITIONS);
     snap_ctx
         .register_table(
@@ -538,13 +572,31 @@ async fn test_postgres_primary_key_partitions_and_snapshots() {
         .expect("register");
     let plain_ctx = make_ctx(TARGET_PARTITIONS);
     plain_ctx
-        .register_table("snap", sql_table(&pool, "snap", ctid(&pool)).await)
+        .register_table(
+            "snap",
+            sql_table(
+                &pool,
+                "snap",
+                Arc::new(PgPrimaryKeyPartitioner::new(Arc::clone(&pool)).with_snapshot(false)),
+            )
+            .await,
+        )
         .expect("register");
 
     let snapshot_plan = plan(&snap_ctx, "SELECT id FROM snap").await;
     let plain_plan = plan(&plain_ctx, "SELECT id FROM snap").await;
     assert_eq!(sql_exec_partitions(&snapshot_plan), Some(TARGET_PARTITIONS));
-    execute(
+    assert_eq!(sql_exec_partitions(&plain_plan), Some(TARGET_PARTITIONS));
+    assert_eq!(
+        count_sessions_in_transaction(&pool).await,
+        0,
+        "planning a snapshot scan opens no transaction"
+    );
+
+    let rows = usize::try_from(ROWS).unwrap();
+    let snapshot_rows = rows_inserting_mid_run(
+        &snapshot_plan,
+        &snap_ctx,
         &pool,
         &format!(
             "INSERT INTO snap SELECT g, 'new' FROM generate_series({}, {}) g",
@@ -553,44 +605,65 @@ async fn test_postgres_primary_key_partitions_and_snapshots() {
         ),
     )
     .await;
-
-    let snapshot_rows: usize = collect(snapshot_plan, snap_ctx.task_ctx())
-        .await
-        .expect("snapshot scan")
-        .iter()
-        .map(|b| b.num_rows())
-        .sum();
     assert_eq!(
-        snapshot_rows,
-        usize::try_from(ROWS).unwrap(),
-        "snapshot scan saw later rows"
+        snapshot_rows, rows,
+        "snapshot scan saw rows inserted mid-run"
     );
-    let plain_rows: usize = collect(plain_plan, plain_ctx.task_ctx())
-        .await
-        .expect("plain scan")
-        .iter()
-        .map(|b| b.num_rows())
-        .sum();
-    assert_eq!(plain_rows, usize::try_from(ROWS).unwrap() + 1000);
     assert_no_open_transactions(&pool).await;
 
-    // Snapshot mode through the factory, with the primary-key partitioner.
+    let plain_rows = rows_inserting_mid_run(
+        &plain_plan,
+        &plain_ctx,
+        &pool,
+        &format!(
+            "INSERT INTO snap SELECT g, 'new' FROM generate_series({}, {}) g",
+            ROWS + 1001,
+            ROWS + 2000
+        ),
+    )
+    .await;
+    assert_eq!(
+        plain_rows,
+        rows + 2000,
+        "plain partitions read their own snapshots"
+    );
+
+    // Running the same plan again takes a fresh snapshot.
+    let rerun_rows: usize = collect(Arc::clone(&snapshot_plan), snap_ctx.task_ctx())
+        .await
+        .expect("snapshot rerun")
+        .iter()
+        .map(|b| b.num_rows())
+        .sum();
+    assert_eq!(rerun_rows, rows + 2000);
+    assert_no_open_transactions(&pool).await;
+
+    // Snapshots are on by default through the factory: while a partition is running,
+    // the coordinator sits idle in its transaction.
     let factory_ctx = make_ctx(TARGET_PARTITIONS);
     factory_ctx
         .register_table(
             "pk_stats",
             PostgresTableFactory::new(Arc::clone(&pool))
                 .with_scan_partitioning(PostgresScanPartitioning::PrimaryKey)
-                .with_scan_snapshot(true)
                 .table_provider(TableReference::bare("pk_stats"))
                 .await
                 .expect("table provider"),
         )
         .expect("register");
-    assert_eq!(
-        sql_exec_partitions(&plan(&factory_ctx, "SELECT id FROM pk_stats").await),
-        Some(TARGET_PARTITIONS)
+    let factory_plan = plan(&factory_ctx, "SELECT id FROM pk_stats").await;
+    assert_eq!(sql_exec_partitions(&factory_plan), Some(TARGET_PARTITIONS));
+    let mut stream = find_sql_exec(&factory_plan)
+        .execute(0, factory_ctx.task_ctx())
+        .expect("execute");
+    assert!(stream.next().await.expect("a batch").is_ok());
+    assert!(
+        count_sessions_in_transaction(&pool).await >= 1,
+        "default factory scan holds a snapshot"
     );
+    drop(stream);
+    drop(factory_plan);
+    assert_no_open_transactions(&pool).await;
     assert_eq!(
         int64_column(&factory_ctx, "SELECT id FROM pk_stats").await,
         expected_ids

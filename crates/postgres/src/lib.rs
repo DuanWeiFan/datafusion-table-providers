@@ -162,11 +162,23 @@ impl std::str::FromStr for PostgresScanPartitioning {
 }
 
 /// Scan partitioning settings for the tables a factory creates.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct ScanPartitioningOptions {
     mode: PostgresScanPartitioning,
     max_partitions: Option<usize>,
     snapshot: bool,
+}
+
+impl Default for ScanPartitioningOptions {
+    fn default() -> Self {
+        Self {
+            mode: PostgresScanPartitioning::default(),
+            max_partitions: None,
+            // Without a shared snapshot, rows updated during a scan can be missed or
+            // returned twice, so consistency is the default.
+            snapshot: true,
+        }
+    }
 }
 
 /// Applies scan partitioning options to a Postgres `SqlTable`.
@@ -224,9 +236,13 @@ impl PostgresTableFactory {
         self
     }
 
-    /// Makes all partitions of a scan read one snapshot of the table (exported by a
-    /// coordinator connection that is held for the scan). Off by default. Doesn't work
-    /// through PgBouncer in transaction mode.
+    /// Whether all partitions of a scan read one snapshot of the table, exported by a
+    /// coordinator connection held while the scan runs. **On by default.**
+    ///
+    /// Turning it off saves that connection, but each partition then reads its own
+    /// snapshot, so rows updated during the scan can be missed or returned twice. Only
+    /// turn it off for tables that aren't updated while they're read, or where shared
+    /// snapshots don't work (such as PgBouncer in transaction mode).
     #[must_use]
     pub fn with_scan_snapshot(mut self, snapshot: bool) -> Self {
         self.scan_partitioning.snapshot = snapshot;
@@ -368,7 +384,7 @@ impl TableProviderFactory for PostgresTableProviderFactory {
                 ))),
             })
             .transpose()?
-            .unwrap_or(false);
+            .unwrap_or(true);
 
         let params = to_secret_map(options);
 

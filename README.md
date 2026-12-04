@@ -135,7 +135,7 @@ ctx.register_table("t", factory.table_provider(TableReference::bare("t")).await?
 ctx.sql("SELECT * FROM t").await?.write_parquet("out/", Default::default(), None).await?;
 ```
 
-With `CREATE EXTERNAL TABLE`, use the options `scan_partitioning 'ctid'` (or `'primary_key'`), `max_scan_partitions '8'` and `scan_snapshot 'true'`.
+With `CREATE EXTERNAL TABLE`, use the options `scan_partitioning 'ctid'` (or `'primary_key'`), `max_scan_partitions '8'` and `scan_snapshot 'false'` (see below).
 
 Two ways to split a scan:
 
@@ -148,7 +148,8 @@ Two ways to split a scan:
 - The partition count is the smallest of: the session's `target_partitions`, `connection_pool_size - 1`, `max_scan_partitions`, and one partition per 1024 pages (8 MiB) of table. Raise `connection_pool_size` (default 10) for more partitions.
 - Partitions only plain tables and materialized views, on Postgres 14+ (TID Range Scan). Redshift, older servers, views, and partitioned parent tables use one query.
 - Scans with a `LIMIT` use one query.
-- By default each partition reads its own snapshot, so rows changed during the scan may be missed (never duplicated). With `.with_scan_snapshot(true)` all partitions import one exported snapshot and see the table as of planning time. This holds one extra connection for the whole scan and doesn't work through PgBouncer in transaction mode.
+- By default all partitions read one snapshot: when the scan starts, a coordinator connection exports its snapshot and every partition imports it, so the result is as consistent as a single query. The coordinator uses one extra connection while the scan runs (`connection_pool_size - 1` leaves room for it). Snapshots are taken per run, not at planning time, so planning or `EXPLAIN` opens no transaction.
+- `.with_scan_snapshot(false)` / `scan_snapshot 'false'` turns this off, and each partition reads its own snapshot. An `UPDATE` writes a new copy of the row, possibly in another partition's range, so rows updated during the scan may be **missed or returned twice**. Only turn it off for tables that aren't updated while they're read, or where shared snapshots don't work (such as PgBouncer in transaction mode).
 - Output has no global order unless the query sorts it.
 - `read_mode=copy` (pool parameter) reads results with binary `COPY`. In our benchmark it wasn't faster than the default `query`, so measure before switching.
 - Dropping a query early cancels the partitions' server-side queries.

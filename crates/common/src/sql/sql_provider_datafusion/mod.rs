@@ -191,7 +191,7 @@ impl<T, P> SqlTable<T, P> {
     async fn partition_exec(
         &self,
         exec: SqlExec<T, P>,
-        partitioner: &dyn ScanPartitioner,
+        partitioner: &Arc<dyn ScanPartitioner>,
         target_partitions: usize,
     ) -> SqlExec<T, P> {
         let target = target_partitions
@@ -223,18 +223,9 @@ impl<T, P> SqlTable<T, P> {
             return exec;
         }
 
-        let mut partitions = ScanPartitions::new(predicates, partitioner.parser_dialect());
-        match partitioner.begin_scan(&self.table_reference).await {
-            Ok(Some(session)) => partitions = partitions.with_session(session),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(
-                    "Not partitioning the scan of {}: couldn't start the scan session: {e}",
-                    self.table_reference
-                );
-                return exec;
-            }
-        }
+        // Any session (e.g. a shared snapshot) starts when the scan runs, not now.
+        let partitions = ScanPartitions::new(predicates, partitioner.parser_dialect())
+            .with_sessions_from(Arc::clone(partitioner), self.table_reference.clone());
         match exec.with_scan_partitions(partitions) {
             Ok(partitioned) => partitioned,
             Err(e) => {
@@ -349,12 +340,8 @@ impl<T, P> TableProvider for SqlTable<T, P> {
         // A LIMIT can't be split across range partitions, so those scans stay whole.
         let exec = match (&self.partitioner, limit) {
             (Some(partitioner), None) => {
-                self.partition_exec(
-                    exec,
-                    partitioner.as_ref(),
-                    state.config().target_partitions(),
-                )
-                .await
+                self.partition_exec(exec, partitioner, state.config().target_partitions())
+                    .await
             }
             _ => exec,
         };
@@ -887,7 +874,7 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let schema = self.schema();
 
@@ -904,12 +891,24 @@ impl<T: 'static, P: 'static> ExecutionPlan for SqlExec<T, P> {
             "SqlExec partition {partition}/{} sql: {sql}",
             partitions.len()
         );
-        let fut = get_stream_holding_connection(
-            Arc::clone(&self.pool),
-            sql,
-            Arc::clone(&schema),
-            partitions.session().cloned(),
-        );
+        // Taken now (not when first polled) so the run counts this partition even if
+        // its stream is dropped unpolled.
+        let lease = partitions.lease_session(&context);
+        let pool = Arc::clone(&self.pool);
+        let projected_schema = Arc::clone(&schema);
+        let fut = async move {
+            let session = match &lease {
+                Some(lease) => lease.session().await?,
+                None => None,
+            };
+            let stream =
+                get_stream_holding_connection(pool, sql, projected_schema, session).await?;
+            // The lease lives as long as the partition's stream.
+            Ok::<_, DataFusionError>(stream.map(move |batch| {
+                let _lease = &lease;
+                batch
+            }))
+        };
         let stream = futures::stream::once(fut).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
@@ -2065,6 +2064,168 @@ mod tests {
                 displayable(plan.as_ref()).one_line().to_string().trim(),
                 r#"SqlExec sql=SELECT * FROM users"#
             );
+        }
+
+        /// Scan sessions start when a run's first partition is polled, once per run,
+        /// and end when the run's partitions are all dropped.
+        mod sessions {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use futures::StreamExt;
+
+            use super::*;
+            use crate::sql::sql_provider_datafusion::ScanSession;
+
+            #[derive(Debug, Default)]
+            struct Counts {
+                begun: AtomicUsize,
+                ended: AtomicUsize,
+            }
+
+            #[derive(Debug)]
+            struct CountingSession(Arc<Counts>);
+
+            impl ScanSession for CountingSession {
+                fn partition_prelude(&self) -> Vec<String> {
+                    vec![]
+                }
+                fn partition_epilogue(&self) -> Vec<String> {
+                    vec![]
+                }
+                fn partition_abort(&self) -> Vec<String> {
+                    vec![]
+                }
+            }
+
+            impl Drop for CountingSession {
+                fn drop(&mut self) {
+                    self.0.ended.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            #[derive(Debug)]
+            struct SessionPartitioner {
+                counts: Arc<Counts>,
+                fail: bool,
+            }
+
+            #[async_trait]
+            impl ScanPartitioner for SessionPartitioner {
+                async fn partition_predicates(
+                    &self,
+                    _table: &TableReference,
+                    target: usize,
+                ) -> DataFusionResult<Vec<String>> {
+                    Ok((0..target)
+                        .map(|i| format!("\"id\" % {target} = {i}"))
+                        .collect())
+                }
+
+                fn parser_dialect(&self) -> SharedParserDialect {
+                    Arc::new(PostgreSqlDialect {})
+                }
+
+                async fn begin_scan(
+                    &self,
+                    _table: &TableReference,
+                ) -> DataFusionResult<Option<Arc<dyn ScanSession>>> {
+                    if self.fail {
+                        return Err(DataFusionError::Execution("no snapshots here".into()));
+                    }
+                    self.counts.begun.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Arc::new(CountingSession(Arc::clone(&self.counts)))))
+                }
+            }
+
+            async fn session_plan(fail: bool) -> (Arc<dyn ExecutionPlan>, Arc<Counts>) {
+                let counts = Arc::new(Counts::default());
+                let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+                let pool = Arc::new(MockDBPool {})
+                    as Arc<dyn DbConnectionPool<(), &'static dyn ToString> + Send + Sync>;
+                let table = SqlTable::new_with_schema("users", &pool, schema, "users")
+                    .with_partitioner(Arc::new(SessionPartitioner {
+                        counts: Arc::clone(&counts),
+                        fail,
+                    }));
+                (scan(&table, 3, &[], None).await, counts)
+            }
+
+            /// Runs every partition with one task context and returns each one's first
+            /// item. (The mock connection can't run queries, so each one is an error
+            /// raised after the session was started.)
+            async fn run(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+                let context = Arc::new(TaskContext::default());
+                let mut streams: Vec<_> = (0..3)
+                    .map(|p| plan.execute(p, Arc::clone(&context)).expect("execute"))
+                    .collect();
+                let mut errors = vec![];
+                for stream in &mut streams {
+                    let item = stream.next().await.expect("an item");
+                    errors.push(item.expect_err("mock connection can't query").to_string());
+                }
+                errors
+            }
+
+            #[tokio::test]
+            async fn planning_starts_no_session() {
+                let (plan, counts) = session_plan(false).await;
+                assert_eq!(exec(&plan).partition_count(), 3);
+                let _ = displayable(plan.as_ref()).indent(true).to_string();
+                assert_eq!(counts.begun.load(Ordering::SeqCst), 0);
+            }
+
+            #[tokio::test]
+            async fn one_session_per_run_released_after_the_run() {
+                let (plan, counts) = session_plan(false).await;
+
+                run(&plan).await;
+                assert_eq!(counts.begun.load(Ordering::SeqCst), 1, "shared by the run");
+                // The run's partitions are gone, so the session ended though the plan
+                // is still alive.
+                assert_eq!(counts.ended.load(Ordering::SeqCst), 1);
+
+                run(&plan).await;
+                assert_eq!(counts.begun.load(Ordering::SeqCst), 2, "fresh per run");
+                assert_eq!(counts.ended.load(Ordering::SeqCst), 2);
+            }
+
+            #[tokio::test]
+            async fn partitions_run_one_after_another_share_the_session() {
+                let (plan, counts) = session_plan(false).await;
+                let context = Arc::new(TaskContext::default());
+                for p in 0..3 {
+                    let mut stream = plan.execute(p, Arc::clone(&context)).expect("execute");
+                    let _ = stream.next().await;
+                }
+                assert_eq!(counts.begun.load(Ordering::SeqCst), 1);
+                assert_eq!(counts.ended.load(Ordering::SeqCst), 1);
+            }
+
+            #[tokio::test]
+            async fn partly_run_session_ends_with_the_plan() {
+                let (plan, counts) = session_plan(false).await;
+                let mut stream = plan
+                    .execute(0, Arc::new(TaskContext::default()))
+                    .expect("execute");
+                let _ = stream.next().await;
+                drop(stream);
+                assert_eq!(counts.ended.load(Ordering::SeqCst), 0, "plan holds the run");
+                drop(plan);
+                assert_eq!(counts.ended.load(Ordering::SeqCst), 1);
+            }
+
+            #[tokio::test]
+            async fn session_errors_fail_every_partition() {
+                let (plan, _counts) = session_plan(true).await;
+                assert_eq!(exec(&plan).partition_count(), 3, "still partitioned");
+                for error in run(&plan).await {
+                    assert!(
+                        error.contains("Couldn't start the scan session")
+                            && error.contains("no snapshots here"),
+                        "{error}"
+                    );
+                }
+            }
         }
     }
 }

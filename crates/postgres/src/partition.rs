@@ -8,11 +8,14 @@
 //!   key, using the column's `pg_stats` histogram (or its min/max for integer keys).
 //!   It works on any Postgres version and suits scans whose filters use the key's index.
 //!
-//! Both can run every partition in one snapshot ([`PgCtidPartitioner::with_snapshot`],
-//! [`PgPrimaryKeyPartitioner::with_snapshot`]): a coordinator connection exports its
-//! snapshot and each partition imports it, so the partitions together see the table as
-//! of one moment. That needs `max_size - 1` free connections plus the coordinator, and
-//! doesn't work through PgBouncer in transaction mode.
+//! By default both run every partition in one snapshot: when the scan starts, a
+//! coordinator connection exports its snapshot and each partition imports it, so the
+//! partitions together see the table as of one moment. The coordinator uses one more
+//! connection while the scan runs, and snapshots can't be shared through PgBouncer in
+//! transaction mode. `with_snapshot(false)` turns this off
+//! ([`PgCtidPartitioner::with_snapshot`], [`PgPrimaryKeyPartitioner::with_snapshot`]);
+//! each partition then reads its own snapshot, so a row updated during the scan can be
+//! missed or returned twice.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -146,8 +149,9 @@ fn pool_partition_limit(pool: &PostgresConnectionPool) -> Option<usize> {
 /// query.
 ///
 /// The first range has no lower bound and the last has no upper bound, so rows on
-/// pages added after the table size was read are still returned. Each partition
-/// sees its own snapshot of the table, and an `UPDATE` writes the new row version
+/// pages added after the table size was read are still returned. Without a shared
+/// snapshot (see [`PgCtidPartitioner::with_snapshot`]), each partition sees its own
+/// snapshot of the table, and an `UPDATE` writes the new row version
 /// wherever there's room, possibly in another partition's range. So a row updated
 /// during the scan may be missed (new version in a range read before the update) or
 /// returned twice (old version read before the update, new version read after it).
@@ -165,7 +169,7 @@ impl PgCtidPartitioner {
         Self {
             pool,
             min_pages_per_partition: DEFAULT_MIN_PAGES_PER_PARTITION,
-            snapshot: false,
+            snapshot: true,
             cache: CatalogCache::new(DEFAULT_CACHE_TTL),
         }
     }
@@ -185,7 +189,8 @@ impl PgCtidPartitioner {
         self
     }
 
-    /// Runs all partitions of a scan in one exported snapshot (see the module docs).
+    /// Whether all partitions of a scan read one exported snapshot (on by default; see
+    /// the module docs).
     #[must_use]
     pub fn with_snapshot(mut self, snapshot: bool) -> Self {
         self.snapshot = snapshot;
@@ -300,7 +305,7 @@ impl PgPrimaryKeyPartitioner {
         Self {
             pool,
             min_pages_per_partition: DEFAULT_MIN_PAGES_PER_PARTITION,
-            snapshot: false,
+            snapshot: true,
             cache: CatalogCache::new(DEFAULT_CACHE_TTL),
         }
     }
@@ -321,7 +326,8 @@ impl PgPrimaryKeyPartitioner {
         self
     }
 
-    /// Runs all partitions of a scan in one exported snapshot (see the module docs).
+    /// Whether all partitions of a scan read one exported snapshot (on by default; see
+    /// the module docs).
     #[must_use]
     pub fn with_snapshot(mut self, snapshot: bool) -> Self {
         self.snapshot = snapshot;
@@ -496,7 +502,12 @@ async fn begin_snapshot_if(
     if !snapshot {
         return Ok(None);
     }
-    let session = PgSnapshotSession::begin(pool).await?;
+    let session = PgSnapshotSession::begin(pool).await.map_err(|e| {
+        DataFusionError::Execution(format!(
+            "{e}. Partitions share a snapshot by default; set scan_snapshot 'false' \
+             (or with_scan_snapshot(false)) to read without one"
+        ))
+    })?;
     Ok(Some(Arc::new(session)))
 }
 
