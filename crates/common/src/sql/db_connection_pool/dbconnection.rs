@@ -163,6 +163,13 @@ pub trait DbConnection<T, P>: Send {
     fn as_async(&self) -> Option<&dyn AsyncDbConnection<T, P>> {
         None
     }
+
+    /// Called instead of a plain drop when a query on this connection was abandoned
+    /// before its results were fully read (for example, a partition stream was
+    /// dropped early). Implementations can cancel the server-side query here.
+    ///
+    /// The default just drops the connection.
+    fn abandon(self: Box<Self>) {}
 }
 
 pub async fn get_tables<T: 'static, P: 'static>(

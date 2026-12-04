@@ -1,5 +1,6 @@
 pub mod arrow_sql_gen;
 pub mod conn;
+pub mod partition;
 pub mod pool;
 
 use crate::arrow_sql_gen::statement_ext::CreateTableBuilderPostgresExt;
@@ -130,14 +131,83 @@ pub enum Error {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// How scans of a Postgres table are split into parallel partitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PostgresScanPartitioning {
+    /// One query per scan (the default).
+    #[default]
+    None,
+    /// Ranges of physical pages (`ctid`); see [`partition::PgCtidPartitioner`].
+    /// Needs Postgres 14+; ignored on older servers and on Redshift.
+    Ctid,
+}
+
+impl std::str::FromStr for PostgresScanPartitioning {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Ok(Self::None),
+            "ctid" => Ok(Self::Ctid),
+            other => Err(format!(
+                "unknown scan_partitioning {other:?}; expected \"none\" or \"ctid\""
+            )),
+        }
+    }
+}
+
+/// Applies a scan partitioning mode to a Postgres `SqlTable`.
+fn with_scan_partitioning(
+    table: SqlTable<PostgresPooledConnection, &'static (dyn ToSql + Sync)>,
+    pool: &Arc<PostgresConnectionPool>,
+    mode: PostgresScanPartitioning,
+    max_partitions: Option<usize>,
+) -> SqlTable<PostgresPooledConnection, &'static (dyn ToSql + Sync)> {
+    let table = match mode {
+        PostgresScanPartitioning::None => return table,
+        PostgresScanPartitioning::Ctid => table.with_partitioner(Arc::new(
+            partition::PgCtidPartitioner::new(Arc::clone(pool)),
+        )),
+    };
+    match max_partitions {
+        Some(max) => table.with_max_partitions(max),
+        None => table,
+    }
+}
+
 pub struct PostgresTableFactory {
     pool: Arc<PostgresConnectionPool>,
+    scan_partitioning: PostgresScanPartitioning,
+    max_scan_partitions: Option<usize>,
 }
 
 impl PostgresTableFactory {
     #[must_use]
     pub fn new(pool: Arc<PostgresConnectionPool>) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            scan_partitioning: PostgresScanPartitioning::None,
+            max_scan_partitions: None,
+        }
+    }
+
+    /// Splits scans of the tables this factory creates into parallel partitions.
+    ///
+    /// The partition count is at most the session's `target_partitions`, the pool size
+    /// minus one, and [`PostgresTableFactory::with_max_scan_partitions`]. Scans with a
+    /// `LIMIT` stay whole. Queries that `datafusion-federation` pushes down as a whole
+    /// (when the federation optimizer is registered) run as one query.
+    #[must_use]
+    pub fn with_scan_partitioning(mut self, mode: PostgresScanPartitioning) -> Self {
+        self.scan_partitioning = mode;
+        self
+    }
+
+    /// Caps the number of partitions per scan.
+    #[must_use]
+    pub fn with_max_scan_partitions(mut self, max: usize) -> Self {
+        self.max_scan_partitions = Some(max);
+        self
     }
 
     pub async fn table_provider(
@@ -147,12 +217,15 @@ impl PostgresTableFactory {
         let pool = Arc::clone(&self.pool);
         let dyn_pool: Arc<DynPostgresConnectionPool> = pool;
 
-        let table_provider = Arc::new(
+        let table_provider = Arc::new(with_scan_partitioning(
             SqlTable::new("postgres", &dyn_pool, table_reference)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .with_dialect(Arc::new(PostgreSqlDialect {})),
-        );
+            &self.pool,
+            self.scan_partitioning,
+            self.max_scan_partitions,
+        ));
 
         #[cfg(feature = "federation")]
         let table_provider = Arc::new(
@@ -248,6 +321,21 @@ impl TableProviderFactory for PostgresTableProviderFactory {
             );
         }
 
+        let scan_partitioning = options
+            .remove("scan_partitioning")
+            .map(|mode| mode.parse::<PostgresScanPartitioning>())
+            .transpose()
+            .map_err(DataFusionError::Plan)?
+            .unwrap_or_default();
+        let max_scan_partitions = options
+            .remove("max_scan_partitions")
+            .map(|max| {
+                max.trim().parse::<usize>().map_err(|e| {
+                    DataFusionError::Plan(format!("invalid max_scan_partitions {max:?}: {e}"))
+                })
+            })
+            .transpose()?;
+
         let params = to_secret_map(options);
 
         let pool = Arc::new(
@@ -301,12 +389,16 @@ impl TableProviderFactory for PostgresTableProviderFactory {
             .context(UnableToCommitPostgresTransactionSnafu)
             .map_err(to_datafusion_error)?;
 
-        let dyn_pool: Arc<DynPostgresConnectionPool> = pool;
+        let dyn_pool: Arc<DynPostgresConnectionPool> =
+            Arc::clone(&pool) as Arc<DynPostgresConnectionPool>;
 
-        let read_provider = Arc::new(
+        let read_provider = Arc::new(with_scan_partitioning(
             SqlTable::new_with_schema("postgres", &dyn_pool, Arc::clone(&schema), name)
                 .with_dialect(Arc::new(PostgreSqlDialect {})),
-        );
+            &pool,
+            scan_partitioning,
+            max_scan_partitions,
+        ));
 
         #[cfg(feature = "federation")]
         let read_provider = Arc::new(read_provider.create_federated_table_provider()?);

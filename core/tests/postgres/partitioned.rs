@@ -1,0 +1,380 @@
+//! Partitioned (ctid range) scans against a real Postgres server.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arrow::array::Int64Array;
+use async_trait::async_trait;
+use datafusion::catalog::TableProvider;
+use datafusion::common::TableReference;
+use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::context::SessionContext;
+use datafusion::physical_plan::{collect, displayable, ExecutionPlan};
+use datafusion::prelude::SessionConfig;
+use datafusion::sql::sqlparser::dialect::PostgreSqlDialect as ParserPostgreSqlDialect;
+use datafusion::sql::unparser::dialect::PostgreSqlDialect;
+use futures::StreamExt;
+
+use datafusion_table_providers::postgres::DynPostgresConnectionPool;
+use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
+use datafusion_table_providers::sql::sql_provider_datafusion::{
+    ScanPartitioner, SharedParserDialect, SqlTable,
+};
+use datafusion_table_providers::util::secrets::to_secret_map;
+use datafusion_table_providers_postgres::partition::PgCtidPartitioner;
+use datafusion_table_providers_postgres::{PostgresScanPartitioning, PostgresTableFactory};
+
+use crate::postgres::common;
+
+const ROWS: i64 = 300_000;
+const TARGET_PARTITIONS: usize = 4;
+
+async fn make_pool(port: u16, size: u32) -> Arc<PostgresConnectionPool> {
+    let mut params = common::get_pg_params(port);
+    params.insert("connection_pool_size".to_string(), size.to_string());
+    Arc::new(
+        PostgresConnectionPool::new(to_secret_map(params))
+            .await
+            .expect("Postgres connection pool should be created"),
+    )
+}
+
+async fn execute(pool: &PostgresConnectionPool, sql: &str) {
+    let conn = pool.connect_direct().await.expect("connection");
+    conn.conn.batch_execute(sql).await.expect(sql);
+}
+
+async fn seed(pool: &PostgresConnectionPool) {
+    execute(
+        pool,
+        &format!(
+            "CREATE TABLE part_big (id BIGINT PRIMARY KEY, grp INT NOT NULL, payload TEXT NOT NULL);
+             INSERT INTO part_big SELECT g, g % 10, repeat('x', 100) FROM generate_series(1, {ROWS}) g;
+             CREATE TABLE part_small (id BIGINT PRIMARY KEY);
+             INSERT INTO part_small SELECT g FROM generate_series(1, 10) g;
+             CREATE VIEW part_view AS SELECT id, grp FROM part_big;"
+        ),
+    )
+    .await;
+}
+
+fn make_ctx(target_partitions: usize) -> SessionContext {
+    SessionContext::new_with_config(SessionConfig::new().with_target_partitions(target_partitions))
+}
+
+async fn sql_table(
+    pool: &Arc<PostgresConnectionPool>,
+    table: &str,
+    partitioner: Arc<dyn ScanPartitioner>,
+) -> Arc<dyn TableProvider> {
+    let dyn_pool: Arc<DynPostgresConnectionPool> =
+        Arc::clone(pool) as Arc<DynPostgresConnectionPool>;
+    Arc::new(
+        SqlTable::new("postgres", &dyn_pool, TableReference::bare(table))
+            .await
+            .expect("table provider")
+            .with_dialect(Arc::new(PostgreSqlDialect {}))
+            .with_partitioner(partitioner),
+    )
+}
+
+fn ctid(pool: &Arc<PostgresConnectionPool>) -> Arc<dyn ScanPartitioner> {
+    Arc::new(PgCtidPartitioner::new(Arc::clone(pool)))
+}
+
+/// The partition count of the plan's `SqlExec`, or `None` if there is no `SqlExec`.
+fn sql_exec_partitions(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    let line = text.lines().find(|line| line.contains("SqlExec"))?;
+    match line.split_once("SqlExec partitions=") {
+        Some((_, rest)) => rest.split_whitespace().next()?.parse().ok(),
+        None => Some(1),
+    }
+}
+
+async fn plan(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
+    ctx.sql(sql)
+        .await
+        .expect(sql)
+        .create_physical_plan()
+        .await
+        .expect(sql)
+}
+
+async fn int64_column(ctx: &SessionContext, sql: &str) -> Vec<i64> {
+    let plan = plan(ctx, sql).await;
+    let batches = collect(plan, ctx.task_ctx()).await.expect(sql);
+    let mut values = Vec::new();
+    for batch in batches {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64 column");
+        values.extend((0..column.len()).map(|i| column.value(i)));
+    }
+    values.sort_unstable();
+    values
+}
+
+async fn active_queries_containing(pool: &PostgresConnectionPool, marker: &str) -> i64 {
+    let conn = pool.connect_direct().await.expect("connection");
+    conn.conn
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE state = 'active' AND pid <> pg_backend_pid() AND position($1 in query) > 0",
+            &[&marker],
+        )
+        .await
+        .expect("pg_stat_activity")
+        .get(0)
+}
+
+/// Each partition sleeps `seconds` before returning its rows.
+#[derive(Debug)]
+struct SleepingPartitioner {
+    seconds: u32,
+}
+
+#[async_trait]
+impl ScanPartitioner for SleepingPartitioner {
+    async fn partition_predicates(
+        &self,
+        _table: &TableReference,
+        target: usize,
+    ) -> DataFusionResult<Vec<String>> {
+        Ok((0..target)
+            .map(|i| {
+                format!(
+                    "\"id\" % {target} = {i} AND (SELECT 1 FROM pg_sleep({})) = 1",
+                    self.seconds
+                )
+            })
+            .collect())
+    }
+
+    fn parser_dialect(&self) -> SharedParserDialect {
+        Arc::new(ParserPostgreSqlDialect {})
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_postgres_partitioned_scans() {
+    let port = crate::get_random_port();
+    let container = common::start_postgres_docker_container(port)
+        .await
+        .expect("Postgres container to start");
+
+    let pool = make_pool(port, 8).await;
+    seed(&pool).await;
+    let expected_ids: Vec<i64> = (1..=ROWS).collect();
+
+    // Full scan: split into ctid ranges, same rows as an unpartitioned read.
+    let ctx = make_ctx(TARGET_PARTITIONS);
+    ctx.register_table("part_big", sql_table(&pool, "part_big", ctid(&pool)).await)
+        .expect("register");
+    let full = plan(&ctx, "SELECT id FROM part_big").await;
+    assert_eq!(sql_exec_partitions(&full), Some(TARGET_PARTITIONS));
+    let verbose = displayable(full.as_ref()).indent(true).to_string();
+    assert!(
+        verbose.contains("ctid"),
+        "partition predicates in EXPLAIN VERBOSE:\n{verbose}"
+    );
+    assert_eq!(
+        int64_column(&ctx, "SELECT id FROM part_big").await,
+        expected_ids
+    );
+
+    // Pushed-down filters are kept in every partition.
+    let filtered = int64_column(&ctx, "SELECT id FROM part_big WHERE grp = 3 OR id < 100").await;
+    let expected: Vec<i64> = (1..=ROWS).filter(|id| id % 10 == 3 || *id < 100).collect();
+    assert_eq!(filtered, expected);
+
+    // Aggregate over a partitioned scan. (`COUNT(*)`, an empty projection, fails on
+    // SqlTable without federation regardless of partitioning: the physical schema is
+    // `SELECT 1`'s one column, the logical one has none.)
+    assert_eq!(
+        int64_column(&ctx, "SELECT count(id) FROM part_big").await,
+        vec![ROWS]
+    );
+
+    // LIMIT: one partition.
+    let limited = plan(&ctx, "SELECT id FROM part_big LIMIT 10").await;
+    assert_eq!(sql_exec_partitions(&limited), Some(1));
+    assert_eq!(
+        int64_column(&ctx, "SELECT id FROM part_big LIMIT 10")
+            .await
+            .len(),
+        10
+    );
+
+    // A table smaller than two partitions' worth of pages, and a view: one partition.
+    ctx.register_table(
+        "part_small",
+        sql_table(&pool, "part_small", ctid(&pool)).await,
+    )
+    .expect("register");
+    ctx.register_table(
+        "part_view",
+        sql_table(&pool, "part_view", ctid(&pool)).await,
+    )
+    .expect("register");
+    assert_eq!(
+        sql_exec_partitions(&plan(&ctx, "SELECT id FROM part_small").await),
+        Some(1)
+    );
+    assert_eq!(
+        sql_exec_partitions(&plan(&ctx, "SELECT id FROM part_view").await),
+        Some(1)
+    );
+    assert_eq!(
+        int64_column(&ctx, "SELECT id FROM part_view").await,
+        expected_ids
+    );
+
+    // A pool of 2 leaves room for 1 partition only.
+    let small_pool = make_pool(port, 2).await;
+    let small_ctx = make_ctx(TARGET_PARTITIONS);
+    small_ctx
+        .register_table(
+            "part_big",
+            sql_table(&small_pool, "part_big", ctid(&small_pool)).await,
+        )
+        .expect("register");
+    assert_eq!(
+        sql_exec_partitions(&plan(&small_ctx, "SELECT id FROM part_big").await),
+        Some(1)
+    );
+
+    // Through PostgresTableFactory (federation-wrapped provider, no federation optimizer).
+    let factory = PostgresTableFactory::new(Arc::clone(&pool))
+        .with_scan_partitioning(PostgresScanPartitioning::Ctid)
+        .with_max_scan_partitions(3);
+    let factory_ctx = make_ctx(TARGET_PARTITIONS);
+    factory_ctx
+        .register_table(
+            "part_big",
+            factory
+                .table_provider(TableReference::bare("part_big"))
+                .await
+                .expect("table provider"),
+        )
+        .expect("register");
+    assert_eq!(
+        sql_exec_partitions(&plan(&factory_ctx, "SELECT id FROM part_big").await),
+        Some(3)
+    );
+    assert_eq!(
+        int64_column(&factory_ctx, "SELECT id FROM part_big").await,
+        expected_ids
+    );
+
+    // With the federation optimizer, the whole query is pushed down as one query.
+    let federated_ctx =
+        SessionContext::new_with_state(datafusion_federation::default_session_state());
+    federated_ctx
+        .register_table(
+            "part_big",
+            factory
+                .table_provider(TableReference::bare("part_big"))
+                .await
+                .expect("table provider"),
+        )
+        .expect("register");
+    let federated = plan(&federated_ctx, "SELECT id FROM part_big").await;
+    assert_ne!(
+        sql_exec_partitions(&federated),
+        Some(3),
+        "federated plan should not be partitioned"
+    );
+    assert_eq!(
+        int64_column(&federated_ctx, "SELECT id FROM part_big").await,
+        expected_ids
+    );
+
+    // Partitions run in parallel, each on its own connection.
+    let sleepy = sql_table(
+        &pool,
+        "part_big",
+        Arc::new(SleepingPartitioner { seconds: 2 }),
+    )
+    .await;
+    let sleepy_ctx = make_ctx(TARGET_PARTITIONS);
+    sleepy_ctx
+        .register_table("sleepy", sleepy)
+        .expect("register");
+    let sleepy_plan = plan(&sleepy_ctx, "SELECT id FROM sleepy").await;
+    assert_eq!(sql_exec_partitions(&sleepy_plan), Some(TARGET_PARTITIONS));
+    let started = Instant::now();
+    let run = tokio::spawn(collect(sleepy_plan, sleepy_ctx.task_ctx()));
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        active_queries_containing(&pool, "pg_sleep(2)").await,
+        i64::try_from(TARGET_PARTITIONS).unwrap(),
+        "all partitions should be running at once"
+    );
+    let batches = run.await.expect("join").expect("collect");
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows, usize::try_from(ROWS).unwrap());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "4 partitions sleeping 2s each took {:?}; they ran one after another",
+        started.elapsed()
+    );
+
+    // Dropping a partition stream early cancels its server-side query.
+    let stuck = sql_table(
+        &pool,
+        "part_big",
+        Arc::new(SleepingPartitioner { seconds: 30 }),
+    )
+    .await;
+    let stuck_ctx = make_ctx(2);
+    stuck_ctx.register_table("stuck", stuck).expect("register");
+    let stuck_plan = plan(&stuck_ctx, "SELECT id FROM stuck").await;
+    let stuck_exec = find_sql_exec(&stuck_plan);
+    let mut stream = stuck_exec
+        .execute(0, stuck_ctx.task_ctx())
+        .expect("execute");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .is_err(),
+        "the sleeping partition shouldn't return rows yet"
+    );
+    assert_eq!(active_queries_containing(&pool, "pg_sleep(30)").await, 1);
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while active_queries_containing(&pool, "pg_sleep(30)").await > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned query should have been cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The pool still works afterwards.
+    assert_eq!(
+        int64_column(&ctx, "SELECT count(id) FROM part_big").await,
+        vec![ROWS]
+    );
+
+    container
+        .remove()
+        .await
+        .expect("to stop postgres container");
+}
+
+/// The `SqlExec` leaf of a plan.
+fn find_sql_exec(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    if plan.name() == "SqlExec" {
+        return Arc::clone(plan);
+    }
+    plan.children()
+        .into_iter()
+        .find_map(|child| {
+            let found = find_sql_exec(child);
+            (found.name() == "SqlExec").then_some(found)
+        })
+        .unwrap_or_else(|| Arc::clone(plan))
+}

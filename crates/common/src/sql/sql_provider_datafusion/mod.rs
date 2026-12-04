@@ -19,7 +19,7 @@ use datafusion::{
     physical_plan::execution_plan::{Boundedness, EmissionType},
     sql::unparser::dialect::{DefaultDialect, Dialect},
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use snafu::prelude::*;
 use std::{fmt, sync::Arc};
 use std::{
@@ -916,12 +916,24 @@ pub async fn get_stream<T: 'static, P: 'static>(
 /// clients that queue queries on one connection (such as tokio-postgres), the next
 /// caller can then get the same connection and wait for this whole result set first.
 /// Partitions must not share a connection like that, or they run one after another.
+///
+/// If the stream (or this future) is dropped before the results are fully read, the
+/// connection is passed to [`DbConnection::abandon`], which may cancel the query.
+/// Because the connection is still held at that point, a cancel can't reach another
+/// caller's query.
 pub async fn get_stream_holding_connection<T: 'static, P: 'static>(
     pool: Arc<dyn DbConnectionPool<T, P> + Send + Sync>,
     sql: String,
     projected_schema: SchemaRef,
 ) -> DataFusionResult<SendableRecordBatchStream> {
-    let conn = pool.connect().await.map_err(to_execution_error)?;
+    let held = HeldConnection {
+        conn: Some(pool.connect().await.map_err(to_execution_error)?),
+        finished: false,
+    };
+    let conn = held
+        .conn
+        .as_ref()
+        .ok_or_else(|| DataFusionError::Internal("held connection missing".to_string()))?;
 
     let stream = if let Some(sync_conn) = conn.as_sync() {
         sync_conn
@@ -939,12 +951,51 @@ pub async fn get_stream_holding_connection<T: 'static, P: 'static>(
     };
 
     let schema = stream.schema();
-    let stream = stream.map(move |batch| {
-        // Owning `conn` here keeps it out of the pool until the stream is dropped.
-        let _held_connection = &conn;
-        batch
-    });
-    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    Ok(Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        HeldConnectionStream {
+            inner: stream,
+            held,
+        },
+    )))
+}
+
+/// A connection that stays out of the pool until its query's results are read.
+struct HeldConnection<T: 'static, P: 'static> {
+    conn: Option<Box<dyn db_connection_pool::dbconnection::DbConnection<T, P>>>,
+    /// Set once the results were read to the end.
+    finished: bool,
+}
+
+impl<T: 'static, P: 'static> Drop for HeldConnection<T, P> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if !self.finished {
+                conn.abandon();
+            }
+        }
+    }
+}
+
+/// A record batch stream that owns the connection its query runs on.
+struct HeldConnectionStream<T: 'static, P: 'static> {
+    inner: SendableRecordBatchStream,
+    held: HeldConnection<T, P>,
+}
+
+impl<T: 'static, P: 'static> futures::Stream for HeldConnectionStream<T, P> {
+    type Item = DataFusionResult<datafusion::arrow::record_batch::RecordBatch>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll = self.inner.as_mut().poll_next(cx);
+        if let std::task::Poll::Ready(None) = poll {
+            self.held.finished = true;
+        }
+        poll
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)]
